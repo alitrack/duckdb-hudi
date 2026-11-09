@@ -81,7 +81,7 @@ same way; data-column filters on an incremental read mask rows only.
 
 `SET hudi_row_estimate = true` reports the kernel's row count of the planned
 file slices as the scan's estimated cardinality. It is off by default because
-hudi-rs 0.5.0 estimates that count from file sizes unless the metadata table
+hudi-rs estimates that count from file sizes unless the metadata table
 records it.
 
 ## Supported tables
@@ -138,7 +138,7 @@ WHERE is_deleted = false;
 maintains for file discovery) into flat rows, so the index content is usable in
 SQL. Only the `files` index is exposed in this release: the other index
 partitions (`record_index`, `bloom_filters`, `column_stats`, `partition_stats`,
-`secondary_index_*`) are stored as an Avro union-of-records that (a) hudi-rs 0.5.0's
+`secondary_index_*`) are stored as an Avro union-of-records that (a) hudi-rs's
 `avro_to_arrow` cannot yet decode through the public read path (`AvroSchema::Ref`
 unimplemented) and (b) DuckDB cannot import as a dense Arrow union. Exposing them
 needs a small hudi-rs visibility PR plus per-index decoders — see
