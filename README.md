@@ -99,7 +99,8 @@ same 1-row default it uses with the estimate off.
 
 ## Table cache
 
-A session keeps the tables `read_hudi` opens, keyed by path and `hudi_option`,
+A session keeps the tables `read_hudi` opens, keyed by path, `hudi_option` and
+whether DuckDB's file system serves the reads (see below),
 together with the read plans made over them (the file slices a query type,
 timestamps and pushed filters select). A later read of the same table lists
 its timeline directory once instead of opening the table again, and a repeated
@@ -123,10 +124,10 @@ read its latest state and are not tied to that snapshot.
 
 ```sql
 -- One row per kept table, that is per location and `hudi_option`, so two rows
--- can share a uri: opens (including reopens after a change), statements served
--- by the kept table after checking its timeline, kept plans, and reads served
--- by a kept plan.
-SELECT uri, opens, hits, plans, plan_hits FROM hudi_table_cache();
+-- can share a uri: whether reads go through DuckDB's file system, opens
+-- (including reopens after a change), statements served by the kept table after
+-- checking its timeline, kept plans, and reads served by a kept plan.
+SELECT uri, duckdb_file_system, opens, hits, plans, plan_hits FROM hudi_table_cache();
 
 -- Open and plan every statement's reads afresh.
 SET hudi_table_cache = false;
@@ -156,6 +157,42 @@ be dropped unread.
 ```sql
 -- Open each slice only when a thread reaches it.
 SET hudi_slice_readahead = false;
+```
+
+## Remote reads through DuckDB's file system
+
+`read_hudi` reads a table's files through DuckDB's file system, and with it
+DuckDB's external file cache and DuckDB secrets as `read_parquet` does, only
+when all of these hold:
+
+- `hudi_duckdb_file_system` is on (the default);
+- the table is on `s3://`, `s3a://`, `gs://`, `gcs://`, `az://` or `abfss://`,
+  and the extension serving it (`httpfs`, or `azure` for `az://` and
+  `abfss://`) is loaded;
+- a DuckDB secret matches the table's URI (`CREATE SECRET`);
+- `hudi_option` sets no storage option (no key outside `hoodie.*`, such as
+  `aws_region` or `aws_endpoint`).
+
+Otherwise every read uses the kernel's own I/O and credentials, as before, so
+loading `httpfs` alone never changes how a table authenticates. With DuckDB's
+file system, a repeated query reads cached blocks, and
+`SET enable_external_file_cache = false` turns the cache off:
+
+```sql
+LOAD httpfs;
+CREATE SECRET (TYPE s3, PROVIDER credential_chain);
+SELECT count(*) FROM read_hudi('s3://bucket/table');
+```
+
+Listing the timeline and partitions stays with the kernel, which takes its
+credentials the way it does for any `read_hudi` without storage options (the
+`AWS_*`, `AZURE_*` and `GOOGLE_*` environment), so both need access to the
+table. `http(s)://`
+tables, local tables and the metadata functions below always use the kernel's
+I/O.
+
+```sql
+SET hudi_duckdb_file_system = false;
 ```
 
 ## Supported tables

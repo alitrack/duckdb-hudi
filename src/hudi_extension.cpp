@@ -37,6 +37,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Have each read_hudi scan thread open its next file slice in the background "
 	                          "while it reads the current one",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("hudi_duckdb_file_system",
+	                          "Read the files of a Hudi table on s3://, gs:// or az:// through DuckDB's file system "
+	                          "and its external file cache when a DuckDB secret matches the table and hudi_option "
+	                          "sets no storage option; listing stays with the Hudi kernel",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("hudi_duckdb_file_system_local",
+	                          "Testing only: also read local Hudi tables through DuckDB's file system",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 }
 
 void HudiExtension::Load(ExtensionLoader &loader) {
