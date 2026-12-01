@@ -34,6 +34,19 @@ jobs:
             brew install ninja protobuf
           fi
 
+      # Stamped with the DuckDB release the submodule is pinned to, as in
+      # release.yml, so the released Python package below loads the build.
+      - name: Resolve the DuckDB release of the submodule
+        run: |
+          commit=$(git -C duckdb rev-parse HEAD)
+          version=$(git ls-remote --tags https://github.com/duckdb/duckdb.git 'v*' |
+            awk -v h="$commit" '$1 == h { sub("refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2; exit }')
+          if [ -z "$version" ]; then
+            echo "the duckdb submodule ($commit) is not at a DuckDB release tag"
+            exit 1
+          fi
+          echo "OVERRIDE_GIT_DESCRIBE=$version" >> "$GITHUB_ENV"
+
       - name: Build (DuckDB + extension, release)
         run: GEN=ninja make release
 
@@ -42,6 +55,15 @@ jobs:
 
       - name: Table cache freshness (commit between two queries of a session)
         run: scripts/table_cache_freshness.sh build/release/duckdb
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Statement snapshot (commit between two reads of one statement)
+        run: |
+          python -m pip install --quiet "duckdb==${OVERRIDE_GIT_DESCRIBE#v}" numpy
+          python scripts/statement_snapshot.py build/release/extension/hudi/hudi.duckdb_extension
 
       - name: SQL gate (loadable extension in the built CLI)
         run: scripts/gate.sh build/release/extension/hudi/hudi.duckdb_extension build/release/duckdb

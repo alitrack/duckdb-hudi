@@ -98,17 +98,21 @@ A statement's `read_hudi` calls read each table at one snapshot, fixed by the
 first of them: a self-join, a CTE referenced twice or a table named in two
 subqueries checks the timeline once, and every `read_hudi` of the table in that
 statement shares the table the check returned, with the cache on or off. A
-path with or without a trailing `/`, and with or without `file://`, names the
-same table. Each statement takes its own snapshot, also inside an explicit
-transaction, as `read_parquet` reads files afresh per statement. The metadata
-functions (`hudi_info`, `hudi_files`, `hudi_commits`, `hudi_mdt`,
-`hudi_stats`) open the table on their own, so they read its latest state and
-are not tied to that snapshot.
+table here is one cache key: a location read with one `hudi_option`. A trailing
+`/`, and on Linux and macOS `file://` before an absolute path (`file:///data/t`
+for `/data/t`), leave the key unchanged, and a relative local path is resolved against the
+working directory first; another spelling of a location, or another
+`hudi_option`, is a separate key read at its own snapshot. Each statement takes
+its own snapshot, also inside an explicit transaction, as `read_parquet` reads
+files afresh per statement. The metadata functions (`hudi_info`, `hudi_files`,
+`hudi_commits`, `hudi_mdt`, `hudi_stats`) open the table on their own, so they
+read its latest state and are not tied to that snapshot.
 
 ```sql
--- One row per kept table: opens (including reopens after a change), statements
--- served by the kept table after checking its timeline, kept plans, and reads
--- served by a kept plan.
+-- One row per kept table, that is per location and `hudi_option`, so two rows
+-- can share a uri: opens (including reopens after a change), statements served
+-- by the kept table after checking its timeline, kept plans, and reads served
+-- by a kept plan.
 SELECT uri, opens, hits, plans, plan_hits FROM hudi_table_cache();
 
 -- Open and plan every statement's reads afresh.
@@ -116,9 +120,12 @@ SET hudi_table_cache = false;
 ```
 
 A session keeps up to 32 tables, and per table up to 8 plans covering at most
-100,000 file slices in all, dropping the least recently used. The kept tables
-and plans are not counted against `memory_limit`; a read with
-`hudi_table_cache = false` drops them.
+100,000 file slices in all, dropping the least recently used. Each kept table
+also keeps hudi-rs's file listing (its file-system view) for every partition
+any of its plans listed, which these limits do not bound. Each connection keeps
+its own tables, and none of this is counted against `memory_limit`. After
+`SET hudi_table_cache = false`, the next `read_hudi` bind releases what the
+session kept.
 
 ## Supported tables
 
