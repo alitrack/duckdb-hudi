@@ -23,7 +23,6 @@ use hudi::object_store::{
     MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreScheme, PutMultipartOptions, PutOptions,
     PutPayload, PutResult,
 };
-use hudi::storage::error::StorageError;
 use url::{Position, Url};
 
 /// The read succeeded.
@@ -32,6 +31,9 @@ pub const HUDI_IO_OK: i32 = 0;
 pub const HUDI_IO_NOT_FOUND: i32 = 1;
 /// Any other failure; the message is in the sink.
 pub const HUDI_IO_ERROR: i32 = 2;
+/// The engine may not read the file (an authorization failure); the message is
+/// in the sink.
+pub const HUDI_IO_DENIED: i32 = 3;
 
 /// Read `uri` (NUL-terminated) into `sink`. Called from tokio blocking threads,
 /// concurrently, so it must be thread-safe.
@@ -118,6 +120,7 @@ struct Fetched {
 #[derive(Debug)]
 enum IoFailure {
     NotFound(String),
+    Denied(String),
     InvalidRange(BoxError),
     Other(String),
 }
@@ -180,6 +183,7 @@ impl HudiReadSink {
         match status {
             HUDI_IO_OK => {}
             HUDI_IO_NOT_FOUND => return Err(IoFailure::NotFound(message())),
+            HUDI_IO_DENIED => return Err(IoFailure::Denied(message())),
             _ => return Err(IoFailure::Other(message())),
         }
         if let Some(e) = self.invalid_range {
@@ -350,16 +354,23 @@ impl DuckDbObjectStore {
     }
 }
 
-/// Whether `error` is an engine read that failed for a reason other than a
-/// missing file, which this store reports as a `Generic` error of its own.
-pub(crate) fn is_engine_read_failure(error: &CoreError) -> bool {
-    matches!(
-        error,
-        CoreError::Storage(StorageError::ObjectStoreError(object_store::Error::Generic {
-            store,
-            ..
-        })) if *store == STORE_NAME
-    )
+/// An engine read the engine was not authorized to make.
+#[derive(Debug)]
+struct AccessDenied(String);
+
+impl fmt::Display for AccessDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AccessDenied {}
+
+/// Whether `error` comes from an engine read the engine was not authorized to
+/// make.
+pub(crate) fn is_engine_access_denied(error: &CoreError) -> bool {
+    let error: &(dyn std::error::Error + 'static) = error;
+    std::iter::successors(Some(error), |e| e.source()).any(|e| e.is::<AccessDenied>())
 }
 
 fn to_object_store_error(location: &Path, failure: IoFailure) -> object_store::Error {
@@ -367,6 +378,10 @@ fn to_object_store_error(location: &Path, failure: IoFailure) -> object_store::E
         IoFailure::NotFound(message) => object_store::Error::NotFound {
             path: location.to_string(),
             source: message.into(),
+        },
+        IoFailure::Denied(message) => object_store::Error::Generic {
+            store: STORE_NAME,
+            source: Box::new(AccessDenied(format!("{location}: {message}"))),
         },
         IoFailure::InvalidRange(source) => object_store::Error::Generic {
             store: STORE_NAME,
@@ -520,6 +535,7 @@ pub(crate) mod tests {
     pub(crate) struct MockIo {
         pub files: HashMap<String, Vec<u8>>,
         pub errors: HashMap<String, String>,
+        pub denied: HashMap<String, String>,
         pub missing: Vec<String>,
         pub uris: Mutex<Vec<String>>,
         pub released: Arc<AtomicUsize>,
@@ -536,6 +552,10 @@ pub(crate) mod tests {
         if let Some(message) = io.errors.get(&uri) {
             hudi_read_sink_set_error(sink, message.as_ptr() as *const c_char, message.len());
             return HUDI_IO_ERROR;
+        }
+        if let Some(message) = io.denied.get(&uri) {
+            hudi_read_sink_set_error(sink, message.as_ptr() as *const c_char, message.len());
+            return HUDI_IO_DENIED;
         }
         let local;
         let data = match io.files.get(&uri) {
@@ -704,6 +724,8 @@ pub(crate) mod tests {
         mock.files
             .insert("s3://bucket/t/small".into(), b"abc".to_vec());
         mock.errors
+            .insert("s3://bucket/t/unavailable".into(), "HTTP 503".into());
+        mock.denied
             .insert("s3://bucket/t/denied".into(), "HTTP 403 Forbidden".into());
         let (store, _) = store_over(mock, "s3://bucket");
 
@@ -715,17 +737,32 @@ pub(crate) mod tests {
         let missing_head = store.head(&Path::from("t/missing")).await.unwrap_err();
         assert!(matches!(missing_head, object_store::Error::NotFound { .. }));
 
-        let denied = store.get(&Path::from("t/denied")).await.unwrap_err();
+        let is_denied = |e: &object_store::Error| {
+            std::error::Error::source(e).is_some_and(|s| s.is::<AccessDenied>())
+        };
+        let unavailable = store.get(&Path::from("t/unavailable")).await.unwrap_err();
         assert!(
             matches!(
-                denied,
+                unavailable,
                 object_store::Error::Generic {
                     store: STORE_NAME,
                     ..
                 }
             ),
-            "{denied:?}"
+            "{unavailable:?}"
         );
+        assert!(!is_denied(&unavailable), "{unavailable:?}");
+        assert!(
+            unavailable.to_string().contains("HTTP 503"),
+            "{unavailable}"
+        );
+        assert!(
+            unavailable.to_string().contains("t/unavailable"),
+            "{unavailable}"
+        );
+
+        let denied = store.get(&Path::from("t/denied")).await.unwrap_err();
+        assert!(is_denied(&denied), "{denied:?}");
         assert!(
             denied.to_string().contains("HTTP 403 Forbidden"),
             "{denied}"

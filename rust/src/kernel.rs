@@ -24,7 +24,7 @@ use hudi::timeline::instant::{Instant, State};
 use hudi::timeline::DEFAULT_LOADING_ACTIONS;
 use url::Url;
 
-use crate::duckdb_io::{is_engine_read_failure, store_root, DuckDbObjectStore, FileIo};
+use crate::duckdb_io::{is_engine_access_denied, store_root, DuckDbObjectStore, FileIo};
 
 /// Shared multi-thread tokio runtime driving the async hudi-rs kernel.
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -151,9 +151,9 @@ pub struct OpenedTable {
 /// Open the table at `uri` with the `hudi_option` pairs (cloud credentials, read
 /// tuning) applied. With `io`, the table reads its files through it, while
 /// listing and writes keep a store built from `uri` and the storage options.
-/// When `io` fails to read the table for any reason but a missing file (the
-/// engine's credentials do not reach it, say), the table is opened again with
-/// hudi-rs's own I/O.
+/// When `io` is not authorized to read the table (the engine's credentials do
+/// not reach it, say), the table is opened again with hudi-rs's own I/O, and if
+/// that fails too the error names both failures.
 pub fn open_table(
     uri: &str,
     hudi_options: Option<String>,
@@ -175,11 +175,19 @@ pub fn open_table(
         .map(|io| engine_object_store(uri, &open_opts, io))
         .transpose()?;
     let engine_io = store.is_some();
+    let failed = |e| format!("failed to open Hudi table at {uri}: {e}");
     let (table, engine_io) = match open(store) {
-        Err(e) if engine_io && is_engine_read_failure(&e) => (open(None), false),
-        opened => (opened, engine_io),
+        Err(e) if engine_io && is_engine_access_denied(&e) => match open(None) {
+            Ok(table) => (table, false),
+            Err(fallback) => {
+                return Err(format!(
+                    "{}; opening it again with hudi-rs's own I/O also failed: {fallback}",
+                    failed(e)
+                ))
+            }
+        },
+        opened => (opened.map_err(failed)?, engine_io),
     };
-    let table = table.map_err(|e| format!("failed to open Hudi table at {uri}: {e}"))?;
     Ok(OpenedTable {
         table,
         hudi_options: args.hudi_options,
@@ -1179,13 +1187,19 @@ mod tests {
         );
     }
 
-    /// A table the engine fails to read is opened again with hudi-rs's own I/O,
-    /// while a file the engine reports missing fails the open.
+    /// A table the engine is not authorized to read is opened again with
+    /// hudi-rs's own I/O, while any other engine failure, or a file the engine
+    /// reports missing, fails the open.
     #[test]
-    fn an_engine_read_failure_reopens_the_table_with_hudi_rs_io() {
+    fn an_engine_access_denial_reopens_the_table_with_hudi_rs_io() {
         use crate::duckdb_io::tests::{mock_file_io, MockIo};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let open_through = |mock: MockIo, path: &str| {
+            let (io, _) = mock_file_io(mock);
+            let io = unsafe { FileIo::take(&io) }.unwrap();
+            open_table(path, None, Some(io))
+        };
         let path = fixture("cow_v6_nonpartitioned");
         let properties = format!("{path}/.hoodie/hoodie.properties");
         let expected = planned_rows(&open_table(&path, None, None).expect("open"));
@@ -1195,11 +1209,9 @@ mod tests {
             released: Arc::clone(&released),
             ..Default::default()
         };
-        mock.errors
+        mock.denied
             .insert(properties.clone(), "HTTP 403 Forbidden".into());
-        let (io, _) = mock_file_io(mock);
-        let io = unsafe { FileIo::take(&io) }.unwrap();
-        let opened = open_table(&path, None, Some(io)).expect("open with hudi-rs I/O");
+        let opened = open_through(mock, &path).expect("open with hudi-rs I/O");
         assert!(!opened.engine_io);
         assert_eq!(
             released.load(Ordering::SeqCst),
@@ -1208,16 +1220,49 @@ mod tests {
         );
         assert_eq!(planned_rows(&opened), expected);
 
+        let mut mock = MockIo::default();
+        mock.errors
+            .insert(properties.clone(), "HTTP 503 Service Unavailable".into());
+        let Err(error) = open_through(mock, &path) else {
+            panic!("an engine failure other than a denial must fail the open");
+        };
+        assert!(error.contains("HTTP 503 Service Unavailable"), "{error}");
+        assert!(!error.contains("hudi-rs's own I/O"), "{error}");
+
         let mock = MockIo {
             missing: vec![properties],
             ..Default::default()
         };
-        let (io, _) = mock_file_io(mock);
-        let io = unsafe { FileIo::take(&io) }.unwrap();
-        let Err(error) = open_table(&path, None, Some(io)) else {
+        let Err(error) = open_through(mock, &path) else {
             panic!("a missing hoodie.properties must fail the open");
         };
         assert!(error.contains("hoodie.properties not found"), "{error}");
+        assert!(!error.contains("hudi-rs's own I/O"), "{error}");
+    }
+
+    /// When the open with hudi-rs's own I/O fails too, the error reports the
+    /// engine's failure first and then hudi-rs's.
+    #[test]
+    fn a_failed_reopen_reports_both_errors() {
+        use crate::duckdb_io::tests::{mock_file_io, MockIo};
+
+        let path = format!("{}/no_such_table", fixture(""));
+        let mut mock = MockIo::default();
+        mock.denied.insert(
+            format!("{path}/.hoodie/hoodie.properties"),
+            "HTTP 403 Forbidden".into(),
+        );
+        let (io, _) = mock_file_io(mock);
+        let io = unsafe { FileIo::take(&io) }.unwrap();
+        let Err(error) = open_table(&path, None, Some(io)) else {
+            panic!("a table neither I/O can read must fail the open");
+        };
+        let engine = error.find("HTTP 403 Forbidden").expect(&error);
+        let reopen = error
+            .find("opening it again with hudi-rs's own I/O also failed")
+            .expect(&error);
+        let kernel = error.find("hoodie.properties not found").expect(&error);
+        assert!(engine < reopen && reopen < kernel, "{error}");
     }
 
     #[test]

@@ -151,13 +151,14 @@ when all of these hold:
 Otherwise every read uses the kernel's own I/O and credentials, so loading
 `httpfs` alone never changes how a table authenticates. A matching secret
 does: an unscoped `CREATE SECRET (TYPE s3, ...)` matches every `s3://` table,
-so those tables' reads are signed with it. When DuckDB fails to read the table
-when it is opened (its `.hoodie/hoodie.properties`) for any reason other than
-a missing file, for example a secret without access to that bucket, the table
-is opened again with the kernel's own I/O, and the session keeps it that way
-until the table is opened again; `hudi_table_cache()` shows which one serves
-it. Give the secret a `SCOPE` to keep other buckets off DuckDB's file system
-altogether.
+so those tables' reads are signed with it. When DuckDB is refused access while
+opening the table (an HTTP 401 or 403, for example a secret without access to
+that bucket), the table is opened again with the kernel's own I/O, and the
+session keeps it that way until the table is opened again;
+`hudi_table_cache()` shows which one serves it. If that open fails too, the
+error shows DuckDB's failure and then the kernel's. Any other DuckDB failure
+fails the read. Give the secret a `SCOPE` to keep other buckets off DuckDB's
+file system altogether.
 
 ```sql
 LOAD httpfs;
