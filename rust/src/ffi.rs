@@ -151,9 +151,9 @@ pub unsafe extern "C" fn hudi_table_open(
 /// [`hudi_table_open`] reading the table's files through `io`. The table takes
 /// ownership of `io->ctx` whether or not the open succeeds: `io->release` is
 /// called once, when nothing uses it any more, from any thread. When `io`
-/// cannot read the table for a reason other than a missing file, the table is
-/// opened with hudi-rs's own I/O instead; `through_io` is set to 1 when the
-/// table reads through `io`, else 0.
+/// reports `HUDI_IO_DENIED` for a read of the table, the table is opened with
+/// hudi-rs's own I/O instead; `through_io` is set to 1 when the table reads
+/// through `io`, else 0.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_open_with_io(
     uri: *const c_char,

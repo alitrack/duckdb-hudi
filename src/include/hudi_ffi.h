@@ -44,14 +44,16 @@ typedef struct HudiPlanInfo {
 // File I/O the table reads its files through, supplied by the engine.
 // `read` reads the file at `uri`: it reports the size and modification time
 // with hudi_read_sink_set_info, which says which bytes to copy and where, and
-// returns HUDI_IO_OK, HUDI_IO_NOT_FOUND, or HUDI_IO_ERROR after
-// hudi_read_sink_set_error. It runs on threads the engine does not own,
-// concurrently. `release` frees `ctx` once nothing uses it, from any thread.
+// returns HUDI_IO_OK, or HUDI_IO_NOT_FOUND, HUDI_IO_DENIED (an authorization
+// failure) or HUDI_IO_ERROR after hudi_read_sink_set_error. It runs on threads
+// the engine does not own, concurrently. `release` frees `ctx` once nothing
+// uses it, from any thread.
 typedef struct HudiReadSink HudiReadSink;
 
 #define HUDI_IO_OK 0
 #define HUDI_IO_NOT_FOUND 1
 #define HUDI_IO_ERROR 2
+#define HUDI_IO_DENIED 3
 
 typedef struct HudiFileIo {
 	void *ctx;
@@ -72,8 +74,8 @@ const char *hudi_last_error(void);
 
 int hudi_table_open(const char *uri, const char *hudi_options, HudiTable **out);
 // Takes ownership of `io->ctx` whether or not the open succeeds. When `io`
-// fails to read the table for a reason other than a missing file, the table is
-// opened with the library's own I/O; `through_io` says which one it reads with.
+// reports HUDI_IO_DENIED for a read of the table, the table is opened with the
+// library's own I/O; `through_io` says which one it reads with.
 int hudi_table_open_with_io(const char *uri, const char *hudi_options, const HudiFileIo *io, HudiTable **out,
                             int *through_io);
 void hudi_table_free(HudiTable *table);

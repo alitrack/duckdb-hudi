@@ -24,14 +24,21 @@ static void SetError(HudiReadSink *sink, const string &message) {
 	hudi_read_sink_set_error(sink, message.c_str(), message.size());
 }
 
-// NOT_FOUND only for a missing file: an HTTP 404 (httpfs puts the status in
-// the extra info) or a local ENOENT. Access errors, server errors and timeouts
-// stay errors.
+// NOT_FOUND for a missing file: an HTTP 404 (an HTTPException carries the
+// status in its extra info) or a local ENOENT. DENIED for an HTTP 401 or 403,
+// or a PermissionException (a file system disabled by DuckDB's configuration,
+// say). Server errors and timeouts stay errors.
 static int FailureStatus(const ErrorData &error) {
+	if (error.Type() == ExceptionType::PERMISSION) {
+		return HUDI_IO_DENIED;
+	}
 	auto &info = error.ExtraInfo();
 	auto status = info.find("status_code");
 	if (status != info.end()) {
-		return status->second == "404" ? HUDI_IO_NOT_FOUND : HUDI_IO_ERROR;
+		if (status->second == "404") {
+			return HUDI_IO_NOT_FOUND;
+		}
+		return status->second == "401" || status->second == "403" ? HUDI_IO_DENIED : HUDI_IO_ERROR;
 	}
 	auto error_number = info.find("errno");
 	if (error_number != info.end() && error_number->second == std::to_string(ENOENT)) {
