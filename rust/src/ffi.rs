@@ -787,7 +787,7 @@ mod tests {
 
     #[test]
     fn pending_plan_take_matches_create() {
-        let table = open("cow_v6_complexkeygen_hivestyle");
+        let table = open("cow_v6_simplekeygen_nonhivestyle");
         let column = CString::new("byteField").unwrap();
         let op = CString::new("IN").unwrap();
         let (ten, thirty) = (CString::new("10").unwrap(), CString::new("30").unwrap());
@@ -861,7 +861,7 @@ mod tests {
 
     #[test]
     fn pending_plan_taken_before_its_turn_is_made_in_place() {
-        let table = open("cow_v6_complexkeygen_hivestyle");
+        let table = open("cow_v6_simplekeygen_nonhivestyle");
         let mut created = std::ptr::null_mut();
         let rc = unsafe { hudi_plan_create(table, &NO_ARGS, std::ptr::null(), 0, &mut created) };
         assert_eq!(rc, 0, "{}", last_error());

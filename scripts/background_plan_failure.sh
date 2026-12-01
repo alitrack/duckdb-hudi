@@ -61,8 +61,9 @@ SELECT 'kept', count(*) FROM read_hudi('$TMP/kept') WHERE "byteField" = 30 AND "
 .shell chmod 755 '$TMP/kept/$LOCKED'
 SQL
 )" || true
-# The path in a planning error differs per run.
-got="$(printf '%s\n' "$got" | sed 's/.*Permission denied.*/planning failed: permission denied/')"
+# The path in a planning error differs per run, and some CLI builds print a
+# usage hint after an error.
+got="$(printf '%s\n' "$got" | sed -e 's/.*Permission denied.*/planning failed: permission denied/' -e '/^hint: /d')"
 
 want="planning failed: permission denied
 filtered,1
