@@ -1141,6 +1141,10 @@ mod tests {
     /// A table opened with the engine's file I/O reads every file through it,
     /// the metadata table's included, and returns the rows a plain open does.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "a local table routed through the engine maps to POSIX paths only; the routed remote schemes are unaffected"
+    )]
     fn engine_file_io_serves_the_reads_of_a_table_with_a_metadata_table() {
         use crate::duckdb_io::tests::{mock_file_io, MockIo};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1191,6 +1195,10 @@ mod tests {
     /// hudi-rs's own I/O, while any other engine failure, or a file the engine
     /// reports missing, fails the open.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "a local table routed through the engine maps to POSIX paths only; the routed remote schemes are unaffected"
+    )]
     fn an_engine_access_denial_reopens_the_table_with_hudi_rs_io() {
         use crate::duckdb_io::tests::{mock_file_io, MockIo};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1243,6 +1251,10 @@ mod tests {
     /// When the open with hudi-rs's own I/O fails too, the error reports the
     /// engine's failure first and then hudi-rs's.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "a local table routed through the engine maps to POSIX paths only; the routed remote schemes are unaffected"
+    )]
     fn a_failed_reopen_reports_both_errors() {
         use crate::duckdb_io::tests::{mock_file_io, MockIo};
 
