@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# A prepared read_hudi statement reads the table as of each execution.
+# Prepared read_hudi, hudi_commits and hudi_info statements read the table as
+# of each execution.
 #
 # Copies the two-commit COW fixture with its latest commit's completed instant
 # held back (the commit is inflight: its data file is written, not yet
@@ -31,19 +32,24 @@ mv "$TMP/table/$INSTANT" "$TMP/held.commit"
 got="$("$DB" -csv -noheader 2>&1 <<SQL
 PREPARE scan AS SELECT count(*), sum("intField") FROM read_hudi('$TMP/table');
 PREPARE commits AS SELECT count(*) FROM hudi_commits('$TMP/table');
+PREPARE info AS SELECT regexp_extract(hudi_info('$TMP/table'), 'latest_commit=([0-9]+)', 1);
 EXECUTE scan;
 EXECUTE commits;
+EXECUTE info;
 .shell mv '$TMP/held.commit' '$TMP/table/$INSTANT'
 .shell rm '$TMP/table/$REPLACED'
 EXECUTE scan;
 EXECUTE commits;
+EXECUTE info;
 SQL
 )" || true
 
 want="3,75000
 1
+20240418173550988
 4,120000
-2"
+2
+20240418173551906"
 
 if [ "$got" = "$want" ]; then
   echo "ok: a prepared statement sees a commit made between two executions"
