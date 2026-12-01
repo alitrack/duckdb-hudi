@@ -13,9 +13,9 @@ namespace duckdb {
 bool HudiUseDuckDBFileSystem(ClientContext &context, const string &uri, const string &hudi_options);
 
 // Opens the table at `uri`, reading its files through DuckDB's caching file
-// system on `context`'s connection. Listing stays with hudi-rs. When DuckDB
-// fails to read the table for a reason other than a missing file, the table is
-// opened with hudi-rs's own I/O, and the handle says so.
+// system on `context`'s connection. Listing stays with hudi-rs. When DuckDB is
+// refused access to the table's files, the table is opened with hudi-rs's own
+// I/O, and the handle says so.
 shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context, const string &uri,
                                                          const string &hudi_options);
 

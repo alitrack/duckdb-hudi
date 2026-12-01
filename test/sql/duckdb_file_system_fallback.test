@@ -14,6 +14,8 @@ require skip_reload
 statement ok
 SET hudi_duckdb_file_system_local = true;
 
+# DuckDB raises a PermissionException for a disabled file system, which counts
+# as an authorization failure and sends the open to the kernel's own I/O.
 statement ok
 SET disabled_filesystems = 'LocalFileSystem';
 
@@ -38,8 +40,9 @@ SELECT duckdb_file_system, opens, hits FROM hudi_table_cache();
 ----
 false	1	1
 
-# The kernel's error is the one reported.
+# When the kernel's own I/O fails too, DuckDB's error is reported first and
+# the kernel's after it.
 statement error
 SELECT * FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/no_such_table');
 ----
-<REGEX>:.*failed to open Hudi table at .*no_such_table: Storage error: Object at location .*no_such_table/\.hoodie/hoodie\.properties not found.*
+<REGEX>:.*failed to open Hudi table at .*no_such_table: .*File system LocalFileSystem has been disabled by configuration.*; opening it again with hudi-rs's own I/O also failed: Storage error: Object at location .*no_such_table/\.hoodie/hoodie\.properties not found.*
