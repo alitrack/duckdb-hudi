@@ -22,7 +22,8 @@
 #   1. read_hudi returns the same rows with the setting on and off, and the
 #      table opened with the setting on is marked as read through DuckDB.
 #   2. With the setting on, a second identical query issues (almost) no GET
-#      bytes: DuckDB's HTTP log counts the GETs and their content-length.
+#      bytes and no HEAD of a file outside .hoodie/: DuckDB's HTTP log counts
+#      the GETs, their content-length, and the HEADs.
 #   3. With enable_external_file_cache = false, a repeat of the query
 #      downloads again.
 #
@@ -60,17 +61,27 @@ query() { echo "SELECT '$1', count(*) || ',' || sum(hash(t)::HUGEINT) FROM read_
 PRELUDE="LOAD httpfs; LOAD '$EXT';
 CREATE SECRET (TYPE s3, PROVIDER credential_chain${AWS_REGION:+, REGION '$AWS_REGION'});"
 
-# GET requests and bytes in DuckDB's HTTP log since the last truncate, as
-# `requests,bytes`.
-gets() {
-  echo "SELECT '$1', count(*) || ',' || coalesce(sum(TRY_CAST(response.headers['content-length'] AS BIGINT)), 0)
-FROM duckdb_logs_parsed('HTTP') WHERE request.type = 'GET';"
+# Requests in DuckDB's HTTP log since the last truncate, as
+# `gets,get_bytes,heads,data_heads`: data_heads are the HEADs of files outside
+# .hoodie/ (base and log files).
+requests() {
+  echo "SELECT '$1',
+    count(*) FILTER (WHERE request.type = 'GET') || ',' ||
+    coalesce(sum(TRY_CAST(response.headers['content-length'] AS BIGINT)) FILTER (WHERE request.type = 'GET'), 0) || ',' ||
+    count(*) FILTER (WHERE request.type = 'HEAD') || ',' ||
+    count(*) FILTER (WHERE request.type = 'HEAD' AND NOT contains(request.url, '/.hoodie/'))
+FROM duckdb_logs_parsed('HTTP');"
 }
 
 # Run a script; print its result lines as `tag|value`, without headers.
 run() { "$DB" -unsigned -list -separator '|' -noheader -c "$1" | tr -d '\r'; }
 # The value of the line tagged $2 in output $1.
 tagged() { printf '%s\n' "$1" | sed -n "s/^$2|//p" | head -1; }
+
+# Field $2 (1-based) of the comma-separated counts $1, or empty.
+field() { printf '%s' "$1" | cut -d, -f"$2"; }
+# Whether every argument is a non-negative integer, so arithmetic on it is safe.
+numbers() { for n in "$@"; do [[ "$n" =~ ^[0-9]+$ ]] || return 1; done; }
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); printf '  ok   %s: %s\n' "$1" "$2"; }
@@ -94,47 +105,55 @@ echo "== 2./3. external file cache =="
 out="$(run "$PRELUDE
 CALL enable_logging('HTTP', storage = 'memory');
 $(query rows1)
-$(gets gets1)
+$(requests reqs1)
 CALL truncate_duckdb_logs();
 $(query rows2)
-$(gets gets2)
+$(requests reqs2)
 SELECT 'cached', count(*) || ',' || coalesce(sum(nr_bytes), 0) FROM duckdb_external_file_cache();
 CALL truncate_duckdb_logs();
 SET enable_external_file_cache = false;
 $(query rows3)
-$(gets gets3)")"
+$(requests reqs3)")"
 first_rows="$(tagged "$out" rows1)"
-first="$(tagged "$out" gets1)"
+first="$(tagged "$out" reqs1)"
 second_rows="$(tagged "$out" rows2)"
-second="$(tagged "$out" gets2)"
+second="$(tagged "$out" reqs2)"
 cached="$(tagged "$out" cached)"
 third_rows="$(tagged "$out" rows3)"
-third="$(tagged "$out" gets3)"
-echo "  first query:          GETs,bytes = $first"
-echo "  repeat, cache on:     GETs,bytes = $second"
+third="$(tagged "$out" reqs3)"
+echo "  first query:          GETs,bytes,HEADs,data HEADs = $first"
+echo "  repeat, cache on:     GETs,bytes,HEADs,data HEADs = $second"
 echo "  cache contents:       blocks,bytes = $cached"
-echo "  repeat, cache off:    GETs,bytes = $third"
+echo "  repeat, cache off:    GETs,bytes,HEADs,data HEADs = $third"
 
-first_bytes="${first#*,}"; second_bytes="${second#*,}"; third_bytes="${third#*,}"
-if [ "$first_rows" = "$on" ] && [ "$second_rows" = "$on" ] && [ "$third_rows" = "$on" ]; then
+first_bytes="$(field "$first" 2)"; second_bytes="$(field "$second" 2)"; third_bytes="$(field "$third" 2)"
+second_data_heads="$(field "$second" 4)"
+if [ -n "$on" ] && [ "$first_rows" = "$on" ] && [ "$second_rows" = "$on" ] && [ "$third_rows" = "$on" ]; then
   ok "rows" "every query returned $on"
 else
   bad "rows" "first=$first_rows second=$second_rows third=$third_rows want=$on"
 fi
-if [ "${first_bytes:-0}" -gt 0 ]; then
+if numbers "$first_bytes" && [ "$first_bytes" -gt 0 ]; then
   ok "first query downloads" "$first_bytes bytes"
 else
-  bad "first query downloads" "no GET bytes logged; DuckDB did not serve the reads"
+  bad "first query downloads" "no GET bytes logged ('$first_bytes'); DuckDB did not serve the reads"
 fi
-if [ "${first_bytes:-0}" -gt 0 ] && [ $((second_bytes * 100)) -le $((first_bytes * CACHED_MAX_PCT)) ]; then
+if numbers "$first_bytes" "$second_bytes" && [ "$first_bytes" -gt 0 ] &&
+  [ $((second_bytes * 100)) -le $((first_bytes * CACHED_MAX_PCT)) ]; then
   ok "cached repeat" "$second_bytes bytes <= ${CACHED_MAX_PCT}% of $first_bytes"
 else
-  bad "cached repeat" "$second_bytes bytes, more than ${CACHED_MAX_PCT}% of $first_bytes"
+  bad "cached repeat" "'$second_bytes' bytes, not within ${CACHED_MAX_PCT}% of '$first_bytes'"
 fi
-if [ "${first_bytes:-0}" -gt 0 ] && [ $((third_bytes * 100)) -ge $((first_bytes * UNCACHED_MIN_PCT)) ]; then
+if numbers "$second_data_heads" && [ "$second_data_heads" -eq 0 ]; then
+  ok "cached repeat HEADs" "no HEAD of a base or log file"
+else
+  bad "cached repeat HEADs" "'$second_data_heads' HEADs of base or log files"
+fi
+if numbers "$first_bytes" "$third_bytes" && [ "$first_bytes" -gt 0 ] &&
+  [ $((third_bytes * 100)) -ge $((first_bytes * UNCACHED_MIN_PCT)) ]; then
   ok "uncached repeat" "$third_bytes bytes >= ${UNCACHED_MIN_PCT}% of $first_bytes"
 else
-  bad "uncached repeat" "$third_bytes bytes, less than ${UNCACHED_MIN_PCT}% of $first_bytes"
+  bad "uncached repeat" "'$third_bytes' bytes, not at least ${UNCACHED_MIN_PCT}% of '$first_bytes'"
 fi
 
 echo

@@ -102,7 +102,7 @@ shared_ptr<HudiTableEntry> HudiTableCache::GetEntry(ClientContext &context, cons
                                                     const string &hudi_options, bool duckdb_file_system, bool keep,
                                                     idx_t query) {
 	auto key_uri = KeyUri(uri);
-	// A table read through DuckDB's file system is kept apart from one read
+	// A table routed through DuckDB's file system is kept apart from one read
 	// through hudi-rs's, so switching the setting reopens it.
 	auto key = to_string(key_uri.size()) + ":" + key_uri + (duckdb_file_system ? "D" : "H") + hudi_options;
 	{
@@ -169,7 +169,6 @@ shared_ptr<HudiTableEntry> HudiTableCache::GetKept(ClientContext &context, const
 	lock_guard<mutex> guard(lock);
 	auto &slot = slots[key];
 	slot.uri = uri;
-	slot.duckdb_file_system = duckdb_file_system;
 	slot.entry = opened;
 	slot.opens++;
 	slot.last_used = ++clock;
@@ -191,8 +190,8 @@ vector<HudiTableCache::EntryInfo> HudiTableCache::Entries() {
 	{
 		lock_guard<mutex> guard(lock);
 		for (auto &slot : slots) {
-			result.push_back(
-			    EntryInfo {slot.second.uri, slot.second.duckdb_file_system, slot.second.opens, slot.second.hits, 0, 0});
+			result.push_back(EntryInfo {slot.second.uri, slot.second.entry->handle->duckdb_file_system,
+			                            slot.second.opens, slot.second.hits, 0, 0});
 			entries.push_back(slot.second.entry);
 		}
 	}

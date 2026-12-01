@@ -66,7 +66,6 @@ public:
 private:
 	struct Slot {
 		string uri;
-		bool duckdb_file_system = false;
 		shared_ptr<HudiTableEntry> entry;
 		idx_t opens = 0;
 		idx_t hits = 0;

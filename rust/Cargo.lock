@@ -2291,7 +2291,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 [[package]]
 name = "hudi"
 version = "0.7.0-dev"
-source = "git+https://github.com/yihua/hudi-rs?rev=2fa7fc4107e95d998f81ae33920e21c56e4db5da#2fa7fc4107e95d998f81ae33920e21c56e4db5da"
+source = "git+https://github.com/yihua/hudi-rs?rev=d6364c7d359b334852269e6723ea794b00e2e062#d6364c7d359b334852269e6723ea794b00e2e062"
 dependencies = [
  "hudi-core",
 ]
@@ -2299,7 +2299,7 @@ dependencies = [
 [[package]]
 name = "hudi-core"
 version = "0.7.0-dev"
-source = "git+https://github.com/yihua/hudi-rs?rev=2fa7fc4107e95d998f81ae33920e21c56e4db5da#2fa7fc4107e95d998f81ae33920e21c56e4db5da"
+source = "git+https://github.com/yihua/hudi-rs?rev=d6364c7d359b334852269e6723ea794b00e2e062#d6364c7d359b334852269e6723ea794b00e2e062"
 dependencies = [
  "apache-avro",
  "apache-avro-derive",

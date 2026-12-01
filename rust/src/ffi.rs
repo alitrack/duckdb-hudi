@@ -150,23 +150,28 @@ pub unsafe extern "C" fn hudi_table_open(
 
 /// [`hudi_table_open`] reading the table's files through `io`. The table takes
 /// ownership of `io->ctx` whether or not the open succeeds: `io->release` is
-/// called once, when nothing uses it any more, from any thread.
+/// called once, when nothing uses it any more, from any thread. When `io`
+/// cannot read the table for a reason other than a missing file, the table is
+/// opened with hudi-rs's own I/O instead; `through_io` is set to 1 when the
+/// table reads through `io`, else 0.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_open_with_io(
     uri: *const c_char,
     hudi_options: *const c_char,
     io: *const HudiFileIo,
     out: *mut *mut HudiTable,
+    through_io: *mut i32,
 ) -> i32 {
     let io = io.as_ref().map(|io| FileIo::take(io));
     guarded(|| {
         let io = io.ok_or("hudi_table_open_with_io: io is null")??;
-        if out.is_null() {
-            return Err("hudi_table_open_with_io: out is null".into());
+        if out.is_null() || through_io.is_null() {
+            return Err("hudi_table_open_with_io: out or through_io is null".into());
         }
         let uri = required_str(uri, "table uri")?.to_string();
         let hudi_options = optional_string(hudi_options, "hudi_option")?;
         let opened = kernel::open_table(&uri, hudi_options, Some(io))?;
+        *through_io = i32::from(opened.engine_io);
         let schema =
             kernel::read_schema(&opened.table).map_err(|e| format!("{e} (table {uri})"))?;
         *out = Box::into_raw(Box::new(HudiTable {

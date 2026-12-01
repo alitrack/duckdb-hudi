@@ -34,6 +34,8 @@ struct HudiTableHandle {
 	bool IsCurrent() const;
 
 	HudiTable *ptr;
+	// Whether the table reads its files through DuckDB's file system.
+	bool duckdb_file_system = false;
 };
 
 struct HudiPlanHandle {
