@@ -20,6 +20,8 @@ use arrow::ffi::FFI_ArrowSchema;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use futures::stream::{BoxStream, StreamExt};
+use tokio::sync::Semaphore;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::kernel::{self, FilterSpec, HudiQueryArgs, OpenedTable, ScanPlan, TimelineMarker};
 
@@ -394,37 +396,47 @@ pub unsafe extern "C" fn hudi_plan_create(
     })
 }
 
+/// The most plans made in the background at once, across all tables.
+const BACKGROUND_PLAN_LIMIT: usize = 8;
+static BACKGROUND_PLANS: Semaphore = Semaphore::const_new(BACKGROUND_PLAN_LIMIT);
+
 /// A plan being made in the background by `hudi_plan_create_start`.
 pub struct HudiPendingPlan {
-    task: tokio::task::JoinHandle<Result<HudiPlan, String>>,
+    task: JoinHandle<Result<HudiPlan, String>>,
+}
+
+fn joined(outcome: Result<Result<HudiPlan, String>, JoinError>) -> Result<HudiPlan, String> {
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(e) if e.is_panic() => Err(format!(
+            "hudi: internal error: {}",
+            panic_message(&e.into_panic())
+        )),
+        Err(e) => Err(format!("hudi: planning did not finish: {e}")),
+    }
 }
 
 impl HudiPendingPlan {
     /// Wait for the plan and return it, or the error planning hit.
     fn take(mut self) -> Result<HudiPlan, String> {
-        match kernel::runtime().block_on(&mut self.task) {
-            Ok(outcome) => outcome,
-            Err(e) if e.is_panic() => Err(format!(
-                "hudi: internal error: {}",
-                panic_message(&e.into_panic())
-            )),
-            Err(e) => Err(format!("hudi: planning did not finish: {e}")),
-        }
+        joined(kernel::runtime().block_on(&mut self.task))
     }
 }
 
 impl Drop for HudiPendingPlan {
     fn drop(&mut self) {
-        // Stops a plan that has not started; one already planning cannot be
-        // stopped and drops its result when it finishes.
+        // Stops a plan still waiting for its turn; one already planning cannot
+        // be stopped and drops its result when it finishes.
         self.task.abort();
     }
 }
 
 /// Start planning as `hudi_plan_create` would, in the background, and write
 /// the handle into `out`. The handle holds what it needs of the table, so the
-/// table may be freed first. Pass it to `hudi_pending_plan_take`, or to
-/// `hudi_pending_plan_free` if the plan is not needed.
+/// table may be freed first. At most `BACKGROUND_PLAN_LIMIT` plans run at
+/// once, and a later one waits for its turn. Pass the handle to
+/// `hudi_pending_plan_take`, or to `hudi_pending_plan_free` if the plan is not
+/// needed.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_plan_create_start(
     table: *const HudiTable,
@@ -445,9 +457,22 @@ pub unsafe extern "C" fn hudi_plan_create_start(
             return Err("hudi_plan_create_start: out is null".into());
         }
         let request = PlanRequest::new(table, args, filters, n_filters, WHAT)?;
-        // A blocking thread, not a runtime worker: planning blocks on the
-        // runtime itself and holds the table's plan lock while it waits.
-        let task = kernel::runtime().spawn_blocking(move || request.plan());
+        let task = kernel::runtime().spawn(async move {
+            let permit = BACKGROUND_PLANS
+                .acquire()
+                .await
+                .map_err(|e| format!("hudi: planning did not start: {e}"))?;
+            // A blocking thread, not a runtime worker: planning blocks on the
+            // runtime itself and holds the table's plan lock while it waits.
+            // The permit goes with it, so a plan counts until it ends.
+            joined(
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    request.plan()
+                })
+                .await,
+            )
+        });
         *out = Box::into_raw(Box::new(HudiPendingPlan { task }));
         Ok(())
     })
@@ -695,21 +720,93 @@ mod tests {
         (out.slice_count, out.partition_count, out.row_estimate)
     }
 
+    /// Each planned slice's partition, file id and base file path.
+    fn slices(plan: *const HudiPlan) -> Vec<(String, String, Option<String>)> {
+        unsafe { &(*plan).plan.slices }
+            .iter()
+            .map(|slice| {
+                (
+                    slice.partition_path.clone(),
+                    slice.file_id().to_string(),
+                    slice.base_file_relative_path().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn take(pending: *mut HudiPendingPlan) -> *mut HudiPlan {
+        let mut plan = std::ptr::null_mut();
+        let rc = unsafe { hudi_pending_plan_take(pending, &mut plan) };
+        assert_eq!(rc, 0, "{}", last_error());
+        plan
+    }
+
     #[test]
     fn pending_plan_take_matches_create() {
+        let table = open("cow_v6_complexkeygen_hivestyle");
+        let column = CString::new("byteField").unwrap();
+        let op = CString::new("IN").unwrap();
+        let (ten, thirty) = (CString::new("10").unwrap(), CString::new("30").unwrap());
+        let values = [ten.as_ptr(), thirty.as_ptr()];
+        let filtered = [HudiFilter {
+            column: column.as_ptr(),
+            op: op.as_ptr(),
+            values: values.as_ptr(),
+            n_values: values.len(),
+        }];
+        let mut planned = Vec::new();
+        for filters in [&[][..], &filtered[..]] {
+            let mut created = std::ptr::null_mut();
+            let rc = unsafe {
+                hudi_plan_create(
+                    table,
+                    &NO_ARGS,
+                    filters.as_ptr(),
+                    filters.len(),
+                    &mut created,
+                )
+            };
+            assert_eq!(rc, 0, "{}", last_error());
+            let taken = take(start(table, filters));
+            assert!(!slices(taken).is_empty());
+            assert_eq!(slices(taken), slices(created));
+            assert_eq!(info(taken), info(created));
+            planned.push(slices(taken));
+            unsafe {
+                hudi_plan_free(taken);
+                hudi_plan_free(created);
+            }
+        }
+        // The filter pruned, so the comparison covers a pruned plan too.
+        assert!(planned[1].len() < planned[0].len());
+        unsafe { hudi_table_free(table) };
+    }
+
+    #[test]
+    fn pending_plans_beyond_the_limit_all_finish() {
         let table = open("cow_v6_nonpartitioned");
-        let mut created = std::ptr::null_mut();
-        let rc = unsafe { hudi_plan_create(table, &NO_ARGS, std::ptr::null(), 0, &mut created) };
-        assert_eq!(rc, 0, "{}", last_error());
-        let pending = start(table, &[]);
-        let mut taken = std::ptr::null_mut();
-        let rc = unsafe { hudi_pending_plan_take(pending, &mut taken) };
-        assert_eq!(rc, 0, "{}", last_error());
-        assert!(info(taken).0 > 0);
-        assert_eq!(info(taken), info(created));
+        let pending: Vec<_> = (0..3 * BACKGROUND_PLAN_LIMIT)
+            .map(|_| start(table, &[]))
+            .collect();
+        // Freeing some while they may still wait for their turn leaves the
+        // others to finish.
+        let mut kept = Vec::new();
+        for (i, handle) in pending.into_iter().enumerate() {
+            if i % 3 == 0 {
+                unsafe { hudi_pending_plan_free(handle) };
+            } else {
+                kept.push(handle);
+            }
+        }
+        let first = take(kept[0]);
+        assert!(!slices(first).is_empty());
+        for handle in kept.into_iter().skip(1) {
+            let plan = take(handle);
+            assert_eq!(slices(plan), slices(first));
+            unsafe { hudi_plan_free(plan) };
+        }
         unsafe {
-            hudi_plan_free(taken);
-            hudi_plan_free(created);
+            hudi_plan_free(first);
             hudi_table_free(table);
         }
     }

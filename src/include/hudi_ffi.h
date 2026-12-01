@@ -61,8 +61,9 @@ int hudi_table_metadata_stream(const HudiTable *table, int kind, struct ArrowArr
 int hudi_plan_create(const HudiTable *table, const HudiReadArgs *args, const HudiFilter *filters, size_t n_filters,
                      HudiPlan **out);
 void hudi_plan_free(HudiPlan *plan);
-// Starts hudi_plan_create in the background. The handle does not depend on the
-// table staying alive. Pass it to hudi_pending_plan_take, or to
+// Starts hudi_plan_create in the background, where a few plans run at once
+// and later ones wait for their turn. The handle does not depend on the table
+// staying alive. Pass it to hudi_pending_plan_take, or to
 // hudi_pending_plan_free if the plan is not needed.
 int hudi_plan_create_start(const HudiTable *table, const HudiReadArgs *args, const HudiFilter *filters,
                            size_t n_filters, HudiPendingPlan **out);

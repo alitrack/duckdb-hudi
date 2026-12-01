@@ -25,12 +25,14 @@ public:
 
 	// The plan kept for `key`, waiting for it if it is still being made, else
 	// the one `create` makes, which is then kept. A kept plan that failed in
-	// the background is dropped and `create` plans again.
-	shared_ptr<HudiPlanHandle> GetPlan(const string &key, const std::function<shared_ptr<HudiPlanHandle>()> &create);
-	// Keeps the plan `start` begins making for `key` unless one is kept
-	// already, and returns it; `start` returns an invalid future when it could
-	// not begin.
-	HudiPlanFuture StartPlan(const string &key, const std::function<HudiPlanFuture()> &start);
+	// the background is dropped; its error is thrown when query `query`
+	// started it, else `create` plans again.
+	shared_ptr<HudiPlanHandle> GetPlan(const string &key, idx_t query,
+	                                   const std::function<shared_ptr<HudiPlanHandle>()> &create);
+	// Keeps the plan `start` begins making for `key` in query `query` unless
+	// one is kept already, and returns it; `start` returns an invalid future
+	// when it could not begin.
+	HudiPlanFuture StartPlan(const string &key, idx_t query, const std::function<HudiPlanFuture()> &start);
 	// Waits for `pending`, a plan StartPlan began for `key`, and keeps it as a
 	// finished plan, or drops it if it failed.
 	void FinishPlan(const string &key, const HudiPlanFuture &pending);
@@ -38,6 +40,7 @@ public:
 	// The kept plans still being made.
 	idx_t RunningPlanCount();
 	idx_t PlanHits();
+	idx_t ForegroundPlans();
 
 	const shared_ptr<HudiTableHandle> handle;
 
@@ -49,11 +52,14 @@ private:
 		HudiPlanFuture pending;
 		// Zero until the plan is made.
 		idx_t slices;
+		// The query that started the plan in the background.
+		idx_t query;
 	};
 
 	KeptPlan *FindPlan(const string &key);
 	void DropPending(const string &key);
 	shared_ptr<HudiPlanHandle> Keep(const string &key, shared_ptr<HudiPlanHandle> plan);
+	void Fill(KeptPlan &kept, shared_ptr<HudiPlanHandle> plan, idx_t slices);
 	void EvictPlans();
 
 	mutex lock;
@@ -61,6 +67,7 @@ private:
 	std::list<KeptPlan> plans;
 	idx_t kept_slices = 0;
 	idx_t plan_hits = 0;
+	idx_t foreground_plans = 0;
 };
 
 // The tables read_hudi opened in one session, keyed by uri and `hudi_option`.
@@ -73,9 +80,13 @@ public:
 	// of each table. With `hudi_table_cache` off, the session drops what it
 	// kept and the table is opened for the statement alone.
 	static shared_ptr<HudiTableEntry> Get(ClientContext &context, const string &uri, const string &hudi_options);
+	// The running statement's query number, or MAXIMUM_QUERY_ID outside a
+	// statement (a relation bound ahead of its execution).
+	static idx_t ActiveQuery(ClientContext &context);
 	// Starts the plan for `key` in the background (see
-	// HudiTableEntry::StartPlan) when a statement is running; the statement's
-	// end waits for it, so no plan outlives the statement that started it.
+	// HudiTableEntry::StartPlan) when a statement is running. QueryEnd waits
+	// for it, so no background plan is still running once DuckDB has ended the
+	// query that started it.
 	static void StartPlan(ClientContext &context, const shared_ptr<HudiTableEntry> &entry, const string &key,
 	                      const std::function<HudiPlanFuture()> &start);
 
@@ -88,6 +99,7 @@ public:
 		idx_t plans;
 		idx_t plan_hits;
 		idx_t running_plans;
+		idx_t foreground_plans;
 	};
 	vector<EntryInfo> Entries();
 
@@ -115,7 +127,7 @@ private:
 		string key;
 		HudiPlanFuture pending;
 	};
-	// The background plans the running statement started.
+	// The background plans started since the last QueryEnd.
 	vector<StartedPlan> started;
 };
 

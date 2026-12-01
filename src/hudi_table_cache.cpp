@@ -30,6 +30,15 @@ void HudiTableEntry::EvictPlans() {
 	}
 }
 
+// Called with the lock held; `kept` may be evicted.
+void HudiTableEntry::Fill(KeptPlan &kept, shared_ptr<HudiPlanHandle> plan, idx_t slices) {
+	kept.plan = std::move(plan);
+	kept.pending = HudiPlanFuture();
+	kept.slices = slices;
+	kept_slices += slices;
+	EvictPlans();
+}
+
 shared_ptr<HudiPlanHandle> HudiTableEntry::Keep(const string &key, shared_ptr<HudiPlanHandle> plan) {
 	auto slices = plan->Info().slice_count;
 	lock_guard<mutex> guard(lock);
@@ -37,15 +46,11 @@ shared_ptr<HudiPlanHandle> HudiTableEntry::Keep(const string &key, shared_ptr<Hu
 	if (kept && kept->plan) {
 		return kept->plan;
 	}
-	if (kept) {
-		kept->plan = plan;
-		kept->pending = HudiPlanFuture();
-		kept->slices = slices;
-	} else {
-		plans.push_front(KeptPlan {key, plan, HudiPlanFuture(), slices});
+	if (!kept) {
+		plans.push_front(KeptPlan {key, nullptr, HudiPlanFuture(), 0, MAXIMUM_QUERY_ID});
+		kept = &plans.front();
 	}
-	kept_slices += slices;
-	EvictPlans();
+	Fill(*kept, plan, slices);
 	return plan;
 }
 
@@ -54,9 +59,10 @@ void HudiTableEntry::DropPending(const string &key) {
 	plans.remove_if([&](const KeptPlan &kept) { return kept.key == key && !kept.plan; });
 }
 
-shared_ptr<HudiPlanHandle> HudiTableEntry::GetPlan(const string &key,
+shared_ptr<HudiPlanHandle> HudiTableEntry::GetPlan(const string &key, idx_t query,
                                                    const std::function<shared_ptr<HudiPlanHandle>()> &create) {
 	HudiPlanFuture pending;
+	bool started_by_query = false;
 	{
 		lock_guard<mutex> guard(lock);
 		auto kept = FindPlan(key);
@@ -66,6 +72,7 @@ shared_ptr<HudiPlanHandle> HudiTableEntry::GetPlan(const string &key,
 		}
 		if (kept) {
 			pending = kept->pending;
+			started_by_query = kept->query == query;
 		}
 	}
 	if (pending.valid()) {
@@ -73,10 +80,13 @@ shared_ptr<HudiPlanHandle> HudiTableEntry::GetPlan(const string &key,
 		try {
 			plan = pending.get();
 		} catch (...) {
-			// A background failure may have been transient or another
-			// statement's, so this statement plans for itself and reports its
-			// own error, if any.
 			DropPending(key);
+			// This query's own failure is final. One from an earlier statement
+			// (DuckDB expands some queries into several) may have been
+			// transient, so this read plans again.
+			if (started_by_query) {
+				throw;
+			}
 		}
 		if (plan) {
 			{
@@ -86,10 +96,15 @@ shared_ptr<HudiPlanHandle> HudiTableEntry::GetPlan(const string &key,
 			return Keep(key, std::move(plan));
 		}
 	}
+	{
+		lock_guard<mutex> guard(lock);
+		foreground_plans++;
+	}
 	return Keep(key, create());
 }
 
-HudiPlanFuture HudiTableEntry::StartPlan(const string &key, const std::function<HudiPlanFuture()> &start) {
+HudiPlanFuture HudiTableEntry::StartPlan(const string &key, idx_t query,
+                                         const std::function<HudiPlanFuture()> &start) {
 	lock_guard<mutex> guard(lock);
 	if (FindPlan(key)) {
 		return HudiPlanFuture();
@@ -98,7 +113,7 @@ HudiPlanFuture HudiTableEntry::StartPlan(const string &key, const std::function<
 	if (!pending.valid()) {
 		return pending;
 	}
-	plans.push_front(KeptPlan {key, nullptr, pending, 0});
+	plans.push_front(KeptPlan {key, nullptr, pending, 0, query});
 	EvictPlans();
 	return pending;
 }
@@ -116,11 +131,7 @@ void HudiTableEntry::FinishPlan(const string &key, const HudiPlanFuture &pending
 	// Taken plans are kept already, and an evicted one stays evicted.
 	for (auto &kept : plans) {
 		if (kept.key == key && !kept.plan) {
-			kept.plan = std::move(plan);
-			kept.pending = HudiPlanFuture();
-			kept.slices = slices;
-			kept_slices += slices;
-			EvictPlans();
+			Fill(kept, std::move(plan), slices);
 			return;
 		}
 	}
@@ -147,9 +158,12 @@ idx_t HudiTableEntry::PlanHits() {
 	return plan_hits;
 }
 
-// The running statement's query number, or MAXIMUM_QUERY_ID outside a statement
-// (a relation bound ahead of its execution).
-static idx_t ActiveQuery(ClientContext &context) {
+idx_t HudiTableEntry::ForegroundPlans() {
+	lock_guard<mutex> guard(lock);
+	return foreground_plans;
+}
+
+idx_t HudiTableCache::ActiveQuery(ClientContext &context) {
 	return context.transaction.HasActiveTransaction() ? context.transaction.GetActiveQuery() : MAXIMUM_QUERY_ID;
 }
 
@@ -165,11 +179,12 @@ shared_ptr<HudiTableEntry> HudiTableCache::Get(ClientContext &context, const str
 
 void HudiTableCache::StartPlan(ClientContext &context, const shared_ptr<HudiTableEntry> &entry, const string &key,
                                const std::function<HudiPlanFuture()> &start) {
-	// Outside a statement no end would wait for the plan.
-	if (ActiveQuery(context) == MAXIMUM_QUERY_ID) {
+	// Outside a statement no QueryEnd would wait for the plan.
+	auto query = ActiveQuery(context);
+	if (query == MAXIMUM_QUERY_ID) {
 		return;
 	}
-	auto pending = entry->StartPlan(key, start);
+	auto pending = entry->StartPlan(key, query, start);
 	if (!pending.valid()) {
 		return;
 	}
@@ -189,7 +204,7 @@ void HudiTableCache::QueryEnd(ClientContext &context) {
 	}
 	// A plan nobody took (PREPARE, a statement that failed before its scan
 	// started, a pushdown pass whose filters a later pass replaced) still reads
-	// storage, so it finishes here, in its statement.
+	// storage, so the end of its query waits for it.
 	for (auto &plan : to_finish) {
 		try {
 			plan.entry->FinishPlan(plan.key, plan.pending);
@@ -296,7 +311,7 @@ vector<HudiTableCache::EntryInfo> HudiTableCache::Entries() {
 	{
 		lock_guard<mutex> guard(lock);
 		for (auto &slot : slots) {
-			result.push_back(EntryInfo {slot.second.uri, slot.second.opens, slot.second.hits, 0, 0, 0});
+			result.push_back(EntryInfo {slot.second.uri, slot.second.opens, slot.second.hits, 0, 0, 0, 0});
 			entries.push_back(slot.second.entry);
 		}
 	}
@@ -304,6 +319,7 @@ vector<HudiTableCache::EntryInfo> HudiTableCache::Entries() {
 		result[i].plans = entries[i]->PlanCount();
 		result[i].plan_hits = entries[i]->PlanHits();
 		result[i].running_plans = entries[i]->RunningPlanCount();
+		result[i].foreground_plans = entries[i]->ForegroundPlans();
 	}
 	std::sort(result.begin(), result.end(),
 	          [](const EntryInfo &a, const EntryInfo &b) { return a.uri < b.uri; });
@@ -323,7 +339,7 @@ static unique_ptr<FunctionData> HudiTableCacheBind(ClientContext &context, Table
                                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
 	names.emplace_back("uri");
 	return_types.emplace_back(LogicalType::VARCHAR);
-	for (auto name : {"opens", "hits", "plans", "plan_hits", "running_plans"}) {
+	for (auto name : {"opens", "hits", "plans", "plan_hits", "running_plans", "foreground_plans"}) {
 		names.emplace_back(name);
 		return_types.emplace_back(LogicalType::BIGINT);
 	}
@@ -351,6 +367,7 @@ static void HudiTableCacheScan(ClientContext &context, TableFunctionInput &data,
 		output.data[3].Append(Value::BIGINT(NumericCast<int64_t>(entry.plans)));
 		output.data[4].Append(Value::BIGINT(NumericCast<int64_t>(entry.plan_hits)));
 		output.data[5].Append(Value::BIGINT(NumericCast<int64_t>(entry.running_plans)));
+		output.data[6].Append(Value::BIGINT(NumericCast<int64_t>(entry.foreground_plans)));
 		count++;
 	}
 }

@@ -1,56 +1,75 @@
 #!/usr/bin/env bash
-# A background plan that fails in one statement does not fail a later one.
+# A background plan that fails in one statement does not fail a later one, and
+# PREPARE plans in the background also with the table cache off.
 #
 # Copies a partitioned COW fixture and makes one partition unreadable, so
-# planning a read of the table fails. Runs a statement that plans in the
-# background (a filtered read, which fails, and a PREPARE of an unfiltered
-# read, which takes no plan), then makes the partition readable again from
-# inside the same CLI session with `.shell` and reads the whole table. The
-# later reads must succeed, as storage is healthy by then.
+# planning a read of it fails. Runs a statement that plans in the background (a
+# filtered read, which fails, and a PREPARE of an unfiltered read, which takes
+# no plan), then makes the partition readable again from inside the same CLI
+# session with `.shell` and runs the reads again. The later reads must succeed,
+# as storage is healthy by then.
+#
+# Then, with hudi_table_cache off, PREPAREs a filtered read and takes read
+# permission off its partition directory, which stops a listing but not the
+# reading of a file whose path is known. EXECUTE must succeed, as PREPARE
+# planned the read, while the same read planned afresh must fail.
 #
 # Usage:
 #   scripts/background_plan_failure.sh [duckdb-bin]
 #
 #   duckdb-bin: a DuckDB CLI with the extension linked in (default: build/release/duckdb)
 #
-# Exit 0 iff every read after the partition is restored succeeds.
+# Exit 0 iff every read gives the expected result. Skipped as root, which file
+# permissions do not stop.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DB="${1:-$ROOT/build/release/duckdb}"
 [ -x "$DB" ] || { echo "FATAL: duckdb CLI not found: $DB" >&2; exit 2; }
+if [ "$(id -u)" -eq 0 ]; then
+  echo "skip: running as root, which file permissions do not stop"
+  exit 0
+fi
 
 TMP="$(mktemp -d)"
 trap 'chmod -R u+rwx "$TMP"; rm -rf "$TMP"' EXIT
 TMP="$(cd "$TMP" && pwd -P)"
 LOCKED="byteField=30/shortField=100"
-for t in filtered prepared; do
+for t in filtered prepared uncached; do
   cp -R "$ROOT/test/fixture/cow_v6_complexkeygen_hivestyle" "$TMP/$t"
 done
 
 got="$("$DB" -csv -noheader 2>&1 <<SQL
 .shell chmod 000 '$TMP/filtered/$LOCKED'
-SELECT 'filtered', count(*) FROM read_hudi('$TMP/filtered') WHERE "byteField" = 20;
+SELECT 'filtered', count(*) FROM read_hudi('$TMP/filtered') WHERE "byteField" = 30;
 .shell chmod 755 '$TMP/filtered/$LOCKED'
-SELECT 'filtered then all', count(*) FROM read_hudi('$TMP/filtered');
+SELECT 'filtered', count(*) FROM read_hudi('$TMP/filtered') WHERE "byteField" = 30;
 .shell chmod 000 '$TMP/prepared/$LOCKED'
 PREPARE whole AS SELECT 'prepared then all', count(*) FROM read_hudi('$TMP/prepared');
 .shell chmod 755 '$TMP/prepared/$LOCKED'
 SELECT 'prepared then all', count(*) FROM read_hudi('$TMP/prepared');
 EXECUTE whole;
+SET hudi_table_cache = false;
+PREPARE uncached AS SELECT 'uncached prepared', count(*) FROM read_hudi('$TMP/uncached') WHERE "byteField" = 30;
+.shell chmod a-r '$TMP/uncached/$LOCKED'
+EXECUTE uncached;
+SELECT 'uncached', count(*) FROM read_hudi('$TMP/uncached') WHERE "byteField" = 30;
+.shell chmod 755 '$TMP/uncached/$LOCKED'
 SQL
 )" || true
 # The path in a planning error differs per run.
 got="$(printf '%s\n' "$got" | sed 's/.*Permission denied.*/planning failed: permission denied/')"
 
 want="planning failed: permission denied
-filtered then all,4
+filtered,1
 prepared then all,4
-prepared then all,4"
+prepared then all,4
+uncached prepared,1
+planning failed: permission denied"
 
 if [ "$got" = "$want" ]; then
-  echo "ok: a failed background plan does not fail a later statement"
+  echo "ok: a failed background plan does not fail a later statement, and PREPARE plans with the cache off"
 else
   echo "FAIL: background plan failure"
   echo "--- want"

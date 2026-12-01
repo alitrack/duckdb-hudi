@@ -313,11 +313,12 @@ void HudiPushdownComplexFilter(ClientContext &context, LogicalGet &get, Function
 			}
 		}
 	}
-	// DuckDB pushes filters into every scan, also one without filters, before
-	// it orders joins, which asks each scan for its plan in turn, so the plans
-	// run side by side. Bind starts none: its plan would lack the filters, and
-	// a statement that only binds (DESCRIBE, CREATE VIEW) never reads it. A
-	// later pass that adds filters starts a plan under its own key.
+	// Filter pushdown reaches each scan, also one without filters, before the
+	// scan's plan is first needed: by join ordering when hudi_row_estimate is
+	// on, else by scan init or EXPLAIN. Starting it here lets the plans of a
+	// statement's scans run side by side. Bind starts none: its plan would lack
+	// the filters, and a statement that only binds (DESCRIBE, CREATE VIEW) never
+	// reads it. A later pass that adds filters starts a plan under its own key.
 	bind.StartPlan(context);
 }
 

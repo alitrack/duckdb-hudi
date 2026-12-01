@@ -51,7 +51,7 @@ struct HudiPlanHandle {
 };
 
 // A plan being made in the background. Destroying the handle stops a plan that
-// has not started; one already planning finishes and is dropped.
+// is still waiting for its turn; one already planning finishes and is dropped.
 struct HudiPendingPlanHandle {
 	explicit HudiPendingPlanHandle(HudiPendingPlan *ptr_p) : ptr(ptr_p) {
 	}
