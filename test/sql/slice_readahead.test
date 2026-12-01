@@ -1,56 +1,152 @@
 # name: test/sql/slice_readahead.test
-# description: read_hudi with fewer threads than file slices, where each thread opens its next slice while it reads the current one
+# description: read_hudi where each scan thread opens its next file slice in the background while it reads the current one, checked against the same reads with hudi_slice_readahead off
 # group: [hudi]
 
 require hudi
 
-# The five-slice table read on one thread, which opens slices 1 to 3 ahead of time; slice 4 is claimed once fewer than
-# twice as many slices as threads are left, so it is opened when it is read.
 statement ok
 SET threads=1;
 
+# The reference reads, with read-ahead off.
 statement ok
-CREATE TABLE txn_one AS SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
+SET hudi_slice_readahead = false;
+
+statement ok
+CREATE TABLE txn_ref AS SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
+
+statement ok
+CREATE TABLE txn_filtered_ref AS SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') WHERE region != 'us';
+
+statement ok
+CREATE TABLE txn_as_of_ref AS SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta', as_of => '20260307162449244');
+
+statement ok
+CREATE TABLE txn_incremental_ref AS SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta', start => '20260307162442820', "end" => '20260307162454799');
+
+statement ok
+CREATE TABLE cow_ref AS SELECT * FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle');
+
+query IIIII
+SELECT (SELECT count(*) FROM txn_ref), (SELECT count(*) FROM txn_filtered_ref), (SELECT count(*) FROM txn_as_of_ref),
+    (SELECT count(*) FROM txn_incremental_ref), (SELECT count(*) FROM cow_ref);
+----
+12	7	8	7	4
+
+query II
+EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
+----
+analyzed_plan	<REGEX>:(?s).*"Slices Read": "5",\s*"Slices Opened Ahead": "0".*
+
+statement ok
+RESET hudi_slice_readahead;
+
+# On one thread a slice is opened ahead while at least two are unclaimed: of n slices, slices 1 to n - 2 are opened
+# ahead, and the last one when it is read.
+query II
+EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
+----
+analyzed_plan	<REGEX>:(?s).*"Slices Read": "5",\s*"Slices Opened Ahead": "3".*
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') EXCEPT ALL FROM txn_ref)),
+    (SELECT count(*) FROM (FROM txn_ref EXCEPT ALL FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta')));
+----
+0	0
+
+# A filter pushed down to the kernel prunes the read to three slices.
+query II
+EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') WHERE region != 'us';
+----
+analyzed_plan	<REGEX>:(?s).*"Slices Read": "3",\s*"Slices Opened Ahead": "1".*
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') WHERE region != 'us' EXCEPT ALL FROM txn_filtered_ref)),
+    (SELECT count(*) FROM (FROM txn_filtered_ref EXCEPT ALL FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') WHERE region != 'us'));
+----
+0	0
+
+# Time travel to a commit with four slices.
+query II
+EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta', as_of => '20260307162449244');
+----
+analyzed_plan	<REGEX>:(?s).*"Slices Read": "4",\s*"Slices Opened Ahead": "2".*
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta', as_of => '20260307162449244') EXCEPT ALL FROM txn_as_of_ref)),
+    (SELECT count(*) FROM (FROM txn_as_of_ref EXCEPT ALL FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta', as_of => '20260307162449244')));
+----
+0	0
+
+# An incremental read over five slices.
+query II
+EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta', start => '20260307162442820', "end" => '20260307162454799');
+----
+analyzed_plan	<REGEX>:(?s).*"Slices Read": "5",\s*"Slices Opened Ahead": "3".*
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta', start => '20260307162442820', "end" => '20260307162454799') EXCEPT ALL FROM txn_incremental_ref)),
+    (SELECT count(*) FROM (FROM txn_incremental_ref EXCEPT ALL FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta', start => '20260307162442820', "end" => '20260307162454799')));
+----
+0	0
+
+# A Copy-on-Write table with three slices.
+query II
+EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle');
+----
+analyzed_plan	<REGEX>:(?s).*"Slices Read": "3",\s*"Slices Opened Ahead": "1".*
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') EXCEPT ALL FROM cow_ref)),
+    (SELECT count(*) FROM (FROM cow_ref EXCEPT ALL FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle')));
+----
+0	0
 
 query I
-SELECT count(*) FROM txn_one;
+SELECT list(id ORDER BY id) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle');
 ----
-12
+[1, 2, 3, 4]
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') LIMIT 2);
+----
+2
+
+# A LIMIT met by the first slice ends the scan with the second slice claimed and opened ahead, which is dropped unread.
+query II
+EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') LIMIT 1;
+----
+analyzed_plan	<REGEX>:(?s).*"Slices Read": "2",\s*"Slices Opened Ahead": "1".*
+
+# An error raised above the scan ends it with a slice opening ahead; the next read is unaffected.
+statement error
+SELECT CAST(_hoodie_record_key AS INTEGER) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
+----
+Conversion Error
 
 query I
 SELECT count(*) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
 ----
 12
 
-query II
-EXPLAIN (ANALYZE, FORMAT json) SELECT count(*) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
-----
-analyzed_plan	<REGEX>:(?s).*"Slices Read": "5",\s*"Slices Opened Ahead": "3".*
-
-# A LIMIT met by the first slice reads only that slice, though the next one was opened ahead.
-query II
-EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') LIMIT 1;
-----
-analyzed_plan	<REGEX>:(?s).*"Slices Read": "1",\s*"Slices Opened Ahead": "1".*
-
+# With more threads the five slices leave little to read ahead: at two threads at most one slice is opened ahead,
+# while four are unclaimed, and from three threads up none is. Every slice is still read once.
 foreach threads 2 3 4 8
 
 statement ok
 SET threads=${threads};
 
-query I
-SELECT count(*) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
-----
-12
-
 query II
 SELECT
-    (SELECT count(*) FROM (FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') EXCEPT ALL FROM txn_one)),
-    (SELECT count(*) FROM (FROM txn_one EXCEPT ALL FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta')));
+    (SELECT count(*) FROM (FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') EXCEPT ALL FROM txn_ref)),
+    (SELECT count(*) FROM (FROM txn_ref EXCEPT ALL FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta')));
 ----
 0	0
 
-# Every slice is read once: the record keys are distinct and every base file contributes.
 query II
 SELECT count(DISTINCT _hoodie_record_key), count(DISTINCT _hoodie_file_name) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
 ----
@@ -59,9 +155,8 @@ SELECT count(DISTINCT _hoodie_record_key), count(DISTINCT _hoodie_file_name) FRO
 query II
 EXPLAIN (ANALYZE, FORMAT json) SELECT count(*) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
 ----
-analyzed_plan	<REGEX>:(?s).*"Slices Read": "5".*
+analyzed_plan	<REGEX>:(?s).*"Slices Read": "5",\s*"Slices Opened Ahead": "[01]".*
 
-# A LIMIT ends the scan, at two threads with a slice opening ahead.
 query I
 SELECT count(*) FROM (SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') LIMIT 3);
 ----
@@ -73,33 +168,6 @@ SELECT count(*) FROM (SELECT _hoodie_record_key FROM read_hudi('test/fixture/mor
 1
 
 endloop
-
-statement ok
-SET threads=2;
-
-query I
-SELECT count(*) FROM (SELECT * FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') LIMIT 2);
-----
-2
-
-query I
-SELECT list(id ORDER BY id) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle');
-----
-[1, 2, 3, 4]
-
-# An error raised above the scan ends it with a slice opening ahead; the next read is unaffected.
-statement ok
-SET threads=1;
-
-statement error
-SELECT CAST(_hoodie_record_key AS INTEGER) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
-----
-Conversion Error
-
-query I
-SELECT count(*) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
-----
-12
 
 statement ok
 RESET threads;

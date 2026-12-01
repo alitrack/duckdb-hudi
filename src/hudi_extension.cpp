@@ -30,6 +30,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Keep the Hudi tables read_hudi opens, and their read plans, for the session, "
 	                          "reopening a table when its timeline changes",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption("hudi_slice_readahead",
+	                          "Have each read_hudi scan thread open its next file slice in the background "
+	                          "while it reads the current one",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 }
 
 void HudiExtension::Load(ExtensionLoader &loader) {
