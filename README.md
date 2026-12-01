@@ -88,10 +88,13 @@ to the merged rows of each batch, so rows that fail never leave the scan and a
 join's probe side shrinks before the join.
 
 A scan reports the kernel's row count of the planned file slices as its
-estimated cardinality, so DuckDB's optimizer can order joins. hudi-rs
-estimates that count from file sizes unless the metadata table records it.
-When a planned slice has no base file or a base file without a count, the scan
-reports no estimate and DuckDB falls back to its own.
+estimated cardinality, so DuckDB's optimizer can order joins. It is an
+estimate, not an upper bound. hudi-rs extrapolates each base file's
+count from its size using one sampled footer, and reads exact counts only when
+it reads footers for filter pruning; rows in log files are not counted, and
+small files are overcounted. When a planned slice has no base file or a base
+file without a count, the scan reports no estimate, which DuckDB treats as the
+same 1-row default it uses with the estimate off.
 `SET hudi_row_estimate = false` turns the estimate off.
 
 ## Table cache

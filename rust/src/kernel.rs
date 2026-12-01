@@ -327,10 +327,11 @@ impl ScanPlan {
 
     /// The kernel's row count of the kept slices' base files when every one
     /// reports one, `None` otherwise, and `Some(0)` for a plan that keeps no
-    /// slice. The kernel estimates the count from the file size unless the
-    /// metadata table records it, so it can be far off for small files; it
-    /// leaves the count at 0 when it has no estimate, so a base file counting
-    /// no rows is taken as one without a count.
+    /// slice. The kernel extrapolates each count from the file size and one
+    /// sampled footer, exact only where it read the file's footer for pruning,
+    /// so it can be far off for small files; it leaves the count at 0 when it
+    /// has no estimate, so a base file counting no rows is taken as one
+    /// without a count.
     pub fn row_estimate(&self) -> Option<i64> {
         let mut total = 0i64;
         for slice in &self.slices {
@@ -1048,7 +1049,7 @@ mod tests {
     /// estimate it, so such a scan has no estimate rather than 0 rows.
     #[test]
     fn row_estimate_is_unknown_when_a_base_file_has_no_count() {
-        let p = fixture("cow_v6_complexkeygen_hivestyle");
+        let p = fixture("cow_v6_simplekeygen_nonhivestyle");
         let opened = open_table(&p, None).expect("open");
         let mut plan = plan_scan(&opened, &HudiQueryArgs::default(), Vec::new()).expect("plan");
         assert!(plan.slices.len() > 1);

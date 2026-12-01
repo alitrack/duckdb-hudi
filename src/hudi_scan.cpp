@@ -422,7 +422,10 @@ static unique_ptr<NodeStatistics> HudiScanCardinality(ClientContext &context, co
 		return nullptr;
 	}
 	auto rows = NumericCast<idx_t>(info.row_estimate);
-	return make_uniq<NodeStatistics>(rows, rows);
+	// An estimate only: the count is extrapolated from file sizes and omits
+	// rows in log files, so it is not an upper bound DuckDB may use to drop a
+	// LIMIT.
+	return make_uniq<NodeStatistics>(rows);
 }
 
 // The empty column lets a count(*) project nothing, so the scan reads only
