@@ -24,7 +24,7 @@ use hudi::timeline::instant::{Instant, State};
 use hudi::timeline::DEFAULT_LOADING_ACTIONS;
 use url::Url;
 
-use crate::duckdb_io::{store_root, DuckDbObjectStore, FileIo};
+use crate::duckdb_io::{is_engine_read_failure, store_root, DuckDbObjectStore, FileIo};
 
 /// Shared multi-thread tokio runtime driving the async hudi-rs kernel.
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -141,6 +141,8 @@ pub fn parse_hudi_option(args: &HudiQueryArgs) -> Result<Vec<(String, String)>, 
 pub struct OpenedTable {
     pub table: Table,
     pub hudi_options: Option<String>,
+    /// Whether the table reads its files through the engine's file I/O.
+    pub engine_io: bool,
     // The kernel's file-system view keeps the file groups each plan listed and
     // pruned, so plans of one table must not interleave.
     plan_lock: Mutex<()>,
@@ -149,6 +151,9 @@ pub struct OpenedTable {
 /// Open the table at `uri` with the `hudi_option` pairs (cloud credentials, read
 /// tuning) applied. With `io`, the table reads its files through it, while
 /// listing and writes keep a store built from `uri` and the storage options.
+/// When `io` fails to read the table for any reason but a missing file (the
+/// engine's credentials do not reach it, say), the table is opened again with
+/// hudi-rs's own I/O.
 pub fn open_table(
     uri: &str,
     hudi_options: Option<String>,
@@ -159,19 +164,26 @@ pub fn open_table(
         ..Default::default()
     };
     let open_opts = parse_hudi_option(&args)?;
+    let open = |store: Option<Arc<dyn ObjectStore>>| {
+        let mut builder = TableBuilder::from_base_uri(uri).with_options(open_opts.clone());
+        if let Some(store) = store {
+            builder = builder.with_object_store(store);
+        }
+        runtime().block_on(builder.build())
+    };
     let store = io
         .map(|io| engine_object_store(uri, &open_opts, io))
         .transpose()?;
-    let mut builder = TableBuilder::from_base_uri(uri).with_options(open_opts);
-    if let Some(store) = store {
-        builder = builder.with_object_store(store);
-    }
-    let table = runtime()
-        .block_on(builder.build())
-        .map_err(|e| format!("failed to open Hudi table at {uri}: {e}"))?;
+    let engine_io = store.is_some();
+    let (table, engine_io) = match open(store) {
+        Err(e) if engine_io && is_engine_read_failure(&e) => (open(None), false),
+        opened => (opened, engine_io),
+    };
+    let table = table.map_err(|e| format!("failed to open Hudi table at {uri}: {e}"))?;
     Ok(OpenedTable {
         table,
         hudi_options: args.hudi_options,
+        engine_io,
         plan_lock: Mutex::new(()),
     })
 }
@@ -1136,6 +1148,7 @@ mod tests {
         });
         let io = unsafe { FileIo::take(&io) }.unwrap();
         let opened = open_table(&path, None, Some(io)).expect("open with engine I/O");
+        assert!(opened.engine_io);
         assert!(opened.table.is_metadata_table_enabled());
         assert_eq!(planned_rows(&opened), expected);
 
@@ -1164,6 +1177,47 @@ mod tests {
             1,
             "dropping the table releases the I/O"
         );
+    }
+
+    /// A table the engine fails to read is opened again with hudi-rs's own I/O,
+    /// while a file the engine reports missing fails the open.
+    #[test]
+    fn an_engine_read_failure_reopens_the_table_with_hudi_rs_io() {
+        use crate::duckdb_io::tests::{mock_file_io, MockIo};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = fixture("cow_v6_nonpartitioned");
+        let properties = format!("{path}/.hoodie/hoodie.properties");
+        let expected = planned_rows(&open_table(&path, None, None).expect("open"));
+
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut mock = MockIo {
+            released: Arc::clone(&released),
+            ..Default::default()
+        };
+        mock.errors
+            .insert(properties.clone(), "HTTP 403 Forbidden".into());
+        let (io, _) = mock_file_io(mock);
+        let io = unsafe { FileIo::take(&io) }.unwrap();
+        let opened = open_table(&path, None, Some(io)).expect("open with hudi-rs I/O");
+        assert!(!opened.engine_io);
+        assert_eq!(
+            released.load(Ordering::SeqCst),
+            1,
+            "the engine's I/O is released once the open gives it up"
+        );
+        assert_eq!(planned_rows(&opened), expected);
+
+        let mock = MockIo {
+            missing: vec![properties],
+            ..Default::default()
+        };
+        let (io, _) = mock_file_io(mock);
+        let io = unsafe { FileIo::take(&io) }.unwrap();
+        let Err(error) = open_table(&path, None, Some(io)) else {
+            panic!("a missing hoodie.properties must fail the open");
+        };
+        assert!(error.contains("hoodie.properties not found"), "{error}");
     }
 
     #[test]

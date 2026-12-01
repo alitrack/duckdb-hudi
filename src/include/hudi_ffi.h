@@ -59,7 +59,8 @@ typedef struct HudiFileIo {
 } HudiFileIo;
 
 // Returns 1 and sets `offset`, `len` and `buf` when `len` bytes of the file
-// starting at `offset` must be copied into `buf`; 0 when no bytes are wanted.
+// starting at `offset` must be copied into `buf`; 0 when no bytes are wanted,
+// or when an out-pointer is null, and then a read that wanted bytes fails.
 // `buf` is uninitialized: `read` returns HUDI_IO_OK only after writing all of it.
 int hudi_read_sink_set_info(HudiReadSink *sink, uint64_t size, int64_t last_modified_us, uint64_t *offset,
                             size_t *len, uint8_t **buf);
@@ -69,8 +70,11 @@ void hudi_read_sink_set_error(HudiReadSink *sink, const char *message, size_t le
 const char *hudi_last_error(void);
 
 int hudi_table_open(const char *uri, const char *hudi_options, HudiTable **out);
-// Takes ownership of `io->ctx` whether or not the open succeeds.
-int hudi_table_open_with_io(const char *uri, const char *hudi_options, const HudiFileIo *io, HudiTable **out);
+// Takes ownership of `io->ctx` whether or not the open succeeds. When `io`
+// fails to read the table for a reason other than a missing file, the table is
+// opened with the library's own I/O; `through_io` says which one it reads with.
+int hudi_table_open_with_io(const char *uri, const char *hudi_options, const HudiFileIo *io, HudiTable **out,
+                            int *through_io);
 void hudi_table_free(HudiTable *table);
 // Writes 1 into out when the table still matches its timeline in storage, 0
 // when the timeline changed and the table has to be opened again.
