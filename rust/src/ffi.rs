@@ -674,7 +674,7 @@ pub unsafe extern "C" fn hudi_slice_open_free(open: *mut HudiSliceOpen) {
 mod tests {
     use super::*;
     use crate::kernel::tests::{fixture, ScratchTable};
-    use arrow::array::Int32Array;
+    use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field};
     use arrow::ffi_stream::ArrowArrayStreamReader;
     use std::sync::mpsc;
@@ -731,27 +731,60 @@ mod tests {
         open
     }
 
-    /// Reads `stream` to the end: its row count, or the first error.
-    fn read_rows(stream: FFI_ArrowArrayStream) -> Result<usize, String> {
-        let reader = ArrowArrayStreamReader::try_new(stream).map_err(|e| e.to_string())?;
-        let mut rows = 0;
-        for batch in reader {
-            rows += batch.map_err(|e| e.to_string())?.num_rows();
-        }
-        Ok(rows)
+    /// Reads `stream` to the end: its batches, or the first error.
+    fn read_batches(stream: FFI_ArrowArrayStream) -> Result<Vec<RecordBatch>, String> {
+        ArrowArrayStreamReader::try_new(stream)
+            .map_err(|e| e.to_string())?
+            .map(|batch| batch.map_err(|e| e.to_string()))
+            .collect()
     }
 
-    fn take_rows(open: *mut HudiSliceOpen) -> Result<usize, String> {
+    fn row_count(batches: Vec<RecordBatch>) -> usize {
+        batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// The `_hoodie_record_key` values of `batches`, in order.
+    fn record_keys(batches: &[RecordBatch]) -> Vec<String> {
+        let mut keys = Vec::new();
+        for batch in batches {
+            let column = batch
+                .column_by_name("_hoodie_record_key")
+                .expect("record key column");
+            let column = arrow::compute::cast(column, &DataType::Utf8).expect("cast");
+            let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+            keys.extend(
+                column
+                    .iter()
+                    .map(|key| key.expect("record key").to_string()),
+            );
+        }
+        keys
+    }
+
+    fn take_batches(open: *mut HudiSliceOpen) -> Result<Vec<RecordBatch>, String> {
         let mut stream = FFI_ArrowArrayStream::empty();
         let out = &mut stream as *mut FFI_ArrowArrayStream as *mut std::ffi::c_void;
         if unsafe { hudi_slice_open_take(open, out) } != 0 {
             return Err(last_error());
         }
-        read_rows(stream)
+        read_batches(stream)
     }
 
-    /// The same slice through the blocking `hudi_plan_slice_stream`.
-    fn blocking_rows(plan: &HudiPlan, slice: usize, columns: &Columns) -> Result<usize, String> {
+    fn take_rows(open: *mut HudiSliceOpen) -> Result<usize, String> {
+        take_batches(open).map(row_count)
+    }
+
+    fn take_keys(open: *mut HudiSliceOpen) -> Result<Vec<String>, String> {
+        take_batches(open).map(|batches| record_keys(&batches))
+    }
+
+    /// The record keys of the same slice through the blocking
+    /// `hudi_plan_slice_stream`.
+    fn blocking_keys(
+        plan: &HudiPlan,
+        slice: usize,
+        columns: &Columns,
+    ) -> Result<Vec<String>, String> {
         let mut stream = FFI_ArrowArrayStream::empty();
         let out = &mut stream as *mut FFI_ArrowArrayStream as *mut std::ffi::c_void;
         let rc = unsafe {
@@ -767,7 +800,7 @@ mod tests {
         if rc != 0 {
             return Err(last_error());
         }
-        read_rows(stream)
+        read_batches(stream).map(|batches| record_keys(&batches))
     }
 
     fn wait_until_finished(open: *mut HudiSliceOpen) {
@@ -791,23 +824,26 @@ mod tests {
         let columns = columns();
         let slices = plan.plan.slices.len();
         assert!(slices > 1, "the fixture has {slices} slices");
-        let mut total = 0;
+        let mut all_keys = Vec::new();
         for slice in 0..slices {
             let open = start(&plan, slice, &columns);
             wait_until_finished(open);
-            let rows = take_rows(open).expect("take");
-            assert_eq!(rows, blocking_rows(&plan, slice, &columns).unwrap());
-            total += rows;
+            let keys = take_keys(open).expect("take");
+            assert!(!keys.is_empty(), "slice {slice} read no rows");
+            assert_eq!(keys, blocking_keys(&plan, slice, &columns).unwrap());
+            all_keys.extend(keys);
         }
         let reference = kernel::hudi_read_batches(&uri, &HudiQueryArgs::default()).expect("read");
-        let expected: usize = reference.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(total, expected);
+        let mut expected = record_keys(&reference);
+        all_keys.sort();
+        expected.sort();
+        assert_eq!(all_keys, expected);
 
         // The handle keeps what it needs of the plan.
-        let expected = blocking_rows(&plan, 0, &columns).unwrap();
+        let expected = blocking_keys(&plan, 0, &columns).unwrap();
         let open = start(&plan, 0, &columns);
         unsafe { hudi_plan_free(Box::into_raw(plan)) };
-        assert_eq!(take_rows(open), Ok(expected));
+        assert_eq!(take_keys(open), Ok(expected));
     }
 
     #[test]
@@ -871,9 +907,11 @@ mod tests {
             .recv_timeout(WAIT)
             .expect("freeing the handle did not stop the open");
 
-        // In a step that does not yield: the step finishes, and the open stops
-        // at the next await point instead of resuming.
+        // In a step that does not yield, freed before the step ends: the step
+        // finishes, and the open stops at the next await point instead of
+        // resuming.
         let (started_tx, started) = mpsc::channel();
+        let (proceed_tx, proceed) = mpsc::channel::<()>();
         let (dropped_tx, dropped) = mpsc::channel();
         let step_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -881,7 +919,9 @@ mod tests {
         let open = spawned(async move {
             let _guard = OnDrop(dropped_tx);
             started_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(200));
+            proceed
+                .recv_timeout(WAIT)
+                .expect("the test did not free the open");
             step_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             tokio::task::yield_now().await;
             resumed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -889,6 +929,7 @@ mod tests {
         });
         started.recv_timeout(WAIT).expect("the open did not start");
         unsafe { hudi_slice_open_free(open) };
+        proceed_tx.send(()).unwrap();
         dropped
             .recv_timeout(WAIT)
             .expect("freeing the handle did not stop the open");
@@ -982,7 +1023,7 @@ mod tests {
             }
         }
         let columns = columns();
-        let blocking = blocking_rows(&plan, 0, &columns).expect_err("blocking open");
+        let blocking = blocking_keys(&plan, 0, &columns).expect_err("blocking open");
         assert!(blocking.contains("Hudi read failed"), "{blocking}");
         let open = start(&plan, 0, &columns);
         assert_eq!(take_rows(open), Err(blocking));
