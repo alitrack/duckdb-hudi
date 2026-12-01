@@ -150,12 +150,15 @@ query, makes it in place rather than wait behind other plans.
 
 A plan that fails in the background fails the query that started it with the
 planning error, and is not kept, so a later statement plans afresh. A plan
-nobody reads (PREPARE, a statement that failed before its scan started) still
-runs to the end: DuckDB's end of the query waits for it, after the query
-commits or rolls back, and for a query DuckDB expands into several statements,
-after the last of them. So PREPARE reads storage and returns once its plans
-are made. With the table cache on, an EXECUTE whose filters match reads the
-plan PREPARE kept.
+nobody reads (a statement that failed before its scan started) still runs to
+the end: DuckDB's end of the query waits for it, after the query commits or
+rolls back, and for a query DuckDB expands into several statements, after the
+last of them.
+
+PREPARE starts no plan: DuckDB binds a prepared `read_hudi` again at every
+EXECUTE and optimizes it only then, so filter pushdown starts the plans in the
+EXECUTE's own query. With the table cache on, an EXECUTE whose filters match a
+kept plan, from an earlier EXECUTE or query, reads that plan instead.
 
 A later optimizer pass (filter statistics, the push into a materialized CTE)
 can add filters to a scan whose plan the first pass already started. The scan
@@ -293,8 +296,9 @@ string form for fixed-width numerics and ISO dates.
 - **Background plan failure** (`scripts/background_plan_failure.sh`): makes a
   partition unreadable while a statement plans in the background, restores it
   from the same CLI session, and checks the next statements read the table;
-  then checks that EXECUTE reads the plan its PREPARE kept before the
-  partition directory lost read permission. Skipped as root.
+  then checks that a filtered query and EXECUTE read the plan an identical
+  earlier query kept before the partition directory lost read permission.
+  Skipped as root.
 
   ```sh
   scripts/background_plan_failure.sh build/release/duckdb

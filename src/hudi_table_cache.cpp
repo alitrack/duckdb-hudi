@@ -202,9 +202,9 @@ void HudiTableCache::QueryEnd(ClientContext &context) {
 		to_finish = std::move(started);
 		started.clear();
 	}
-	// A plan nobody took (PREPARE, a statement that failed before its scan
-	// started, a pushdown pass whose filters a later pass replaced) still reads
-	// storage, so the end of its query waits for it.
+	// A plan nobody took (a statement that failed before its scan started, a
+	// pushdown pass whose filters a later pass extended) still reads storage,
+	// so the end of its query waits for it.
 	for (auto &plan : to_finish) {
 		try {
 			plan.entry->FinishPlan(plan.key, plan.pending);

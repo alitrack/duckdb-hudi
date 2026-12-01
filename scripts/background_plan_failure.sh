@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A background plan that fails in one statement does not fail a later one, and
-# the plan a PREPARE makes in the background is kept for its EXECUTE.
+# a kept plan serves a later identical read without listing storage again.
 #
 # Copies a partitioned COW fixture and makes one partition unreadable, so
 # planning a read of it fails. Runs a statement that plans in the background (a
@@ -9,11 +9,12 @@
 # session with `.shell` and runs the reads again. The later reads must succeed,
 # as storage is healthy by then.
 #
-# Then PREPAREs a filtered read and takes read permission off its partition
-# directory, which stops a listing but not the reading of a file whose path is
-# known. EXECUTE must succeed, as PREPARE planned the read and the table cache
-# kept the plan, while a read of that partition under other filters, which
-# plans afresh, must fail.
+# Then runs a filtered read so the table cache keeps its plan, and takes read
+# permission off its partition directory, which stops a listing but not the
+# reading of a file whose path is known. The same filtered read, as a
+# query and as the EXECUTE of a statement prepared before it, must succeed, as
+# both read the kept plan, while a read of that partition under other filters,
+# which plans afresh, must fail.
 #
 # Usage:
 #   scripts/background_plan_failure.sh [duckdb-bin]
@@ -52,7 +53,9 @@ PREPARE whole AS SELECT 'prepared then all', count(*) FROM read_hudi('$TMP/prepa
 SELECT 'prepared then all', count(*) FROM read_hudi('$TMP/prepared');
 EXECUTE whole;
 PREPARE kept AS SELECT 'prepared kept', count(*) FROM read_hudi('$TMP/kept') WHERE "byteField" = 30;
+SELECT 'kept', count(*) FROM read_hudi('$TMP/kept') WHERE "byteField" = 30;
 .shell chmod a-r '$TMP/kept/$LOCKED'
+SELECT 'kept', count(*) FROM read_hudi('$TMP/kept') WHERE "byteField" = 30;
 EXECUTE kept;
 SELECT 'kept', count(*) FROM read_hudi('$TMP/kept') WHERE "byteField" = 30 AND "intField" > 0;
 .shell chmod 755 '$TMP/kept/$LOCKED'
@@ -65,11 +68,13 @@ want="planning failed: permission denied
 filtered,1
 prepared then all,4
 prepared then all,4
+kept,1
+kept,1
 prepared kept,1
 planning failed: permission denied"
 
 if [ "$got" = "$want" ]; then
-  echo "ok: a failed background plan does not fail a later statement, and EXECUTE reads the plan PREPARE kept"
+  echo "ok: a failed background plan does not fail a later statement, and a kept plan serves a later identical read and EXECUTE"
 else
   echo "FAIL: background plan failure"
   echo "--- want"

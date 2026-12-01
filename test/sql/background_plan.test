@@ -123,30 +123,48 @@ SELECT opens, hits, plans, plan_hits, running_plans, foreground_plans FROM hudi_
 ----
 1	1	2	2	0	0
 
-# PREPARE plans the statement, which starts the filtered plan; the end of the
-# PREPARE query waits for it, so nothing is still planning once PREPARE
-# returns, and EXECUTE takes up the finished plan.
+# read_hudi opts out of the statement cache, so PREPARE binds the statement
+# and drops the bound plan without optimizing it: no pushdown runs, so no plan
+# is started.
 statement ok
 PREPARE filtered AS SELECT count(*) FROM read_hudi('test/fixture/mor_v6_simplekeygen_nonhivestyle') WHERE "byteField" = 10;
 
-query III
-SELECT plans, plan_hits, running_plans FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
+query IIII
+SELECT plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
 ----
-2	1	0
+1	1	0	0
 
+# EXECUTE binds and optimizes the statement again, so its pushdown starts the
+# filtered plan in the background and its scan takes it.
 query I
 EXECUTE filtered;
 ----
 2
 
-query III
-SELECT plans, plan_hits, running_plans FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
+query IIII
+SELECT plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
 ----
-2	2	0
+2	2	0	0
+
+# A second EXECUTE, and a query with the same filters, read the kept plan.
+query I
+EXECUTE filtered;
+----
+2
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/mor_v6_simplekeygen_nonhivestyle') WHERE "byteField" = 10;
+----
+2
+
+query IIII
+SELECT plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
+----
+2	4	0	0
 
 # Without the cache, each read plans in the background over a table opened for
 # it alone, and keeps nothing for hudi_table_cache() to show, so these only
-# check that the uncached reads, failures, DESCRIBE and PREPARE work.
+# check that the uncached reads, failures, DESCRIBE, PREPARE and EXECUTE work.
 statement ok
 SET hudi_table_cache = false;
 
