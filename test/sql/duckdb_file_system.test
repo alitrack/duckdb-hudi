@@ -94,6 +94,41 @@ SELECT duckdb_file_system, opens FROM hudi_table_cache() WHERE ends_with(uri, 'c
 false	1
 false	1
 
+# Base and log files are written once, so a repeat read serves their cached
+# blocks without opening them; files under .hoodie/ are opened to validate
+# theirs. With hudi_table_cache off the repeat opens and plans the table again,
+# so it reads both kinds.
+statement ok
+SET hudi_table_cache = false;
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
+----
+12
+
+statement ok
+CALL enable_logging('FileSystem');
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta');
+----
+12
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT
+    count(*) FILTER (WHERE contains(path, '/.hoodie/')) > 0,
+    count(*) FILTER (WHERE NOT contains(path, '/.hoodie/'))
+FROM duckdb_logs_parsed('FileSystem')
+WHERE op = 'OPEN' AND contains(path, 'v9_txns_simple_meta');
+----
+true	0
+
+statement ok
+RESET hudi_table_cache;
+
 # A missing table fails the same way on either path.
 statement error
 SELECT * FROM read_hudi('test/fixture/no_such_table');

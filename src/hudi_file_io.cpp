@@ -52,12 +52,13 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 			return HUDI_IO_ERROR;
 		}
 		OpenFileInfo info(uri_p);
-		// The timeline and table config change in place, so their cached blocks
-		// are always validated, whatever validate_external_file_cache says.
-		if (info.path.find("/.hoodie/") != string::npos) {
-			info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
-			info.extended_info->options["validate_external_file_cache"] = Value::BOOLEAN(true);
-		}
+		// Overrides validate_external_file_cache. Base and log files are written
+		// once, so their cached blocks are served without asking the store again;
+		// the timeline and table config under .hoodie/ change in place, so theirs
+		// are always validated.
+		info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+		info.extended_info->options["validate_external_file_cache"] =
+		    Value::BOOLEAN(info.path.find("/.hoodie/") != string::npos);
 		auto fs = CachingFileSystem::Get(*context);
 		auto flags = FileFlags::FILE_FLAGS_READ;
 		flags.SetRequestSizing(RequestSizing::BY_READER);
@@ -72,7 +73,8 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 		uint8_t *buf = nullptr;
 		if (hudi_read_sink_set_info(sink, size, last_modified_us, &offset, &len, &buf) == 1) {
 			// One read for the whole range, so DuckDB fetches its blocks
-			// concurrently; hudi-rs bounds the size of a single read above this.
+			// concurrently. Nothing bounds its size: a whole-file get or a set of
+			// coalesced ranges arrives as one read.
 			handle->Read(len, offset).CopyTo(buf, len);
 		}
 		return HUDI_IO_OK;
@@ -99,13 +101,14 @@ static bool BooleanSetting(ClientContext &context, const char *name, bool defaul
 }
 
 // The DuckDB secret type that authenticates `uri`, or null for a scheme that
-// is not routed through DuckDB. http(s):// is left out: DuckDB reads it without
+// is not routed through DuckDB. These are the schemes both DuckDB and the
+// kernel's object_store read. http(s):// is left out: DuckDB reads it without
 // a secret, so routing it would change whose credentials a read uses without
 // the user saying so, and an https:// URI can name an Azure container that the
 // kernel and DuckDB map to object paths differently.
 static const char *SecretTypeOf(const string &uri) {
-	static const char *const SCHEMES[][2] = {{"s3://", "s3"},   {"s3a://", "s3"},   {"gs://", "gcs"},
-	                                         {"gcs://", "gcs"}, {"az://", "azure"}, {"abfss://", "azure"}};
+	static const char *const SCHEMES[][2] = {
+	    {"s3://", "s3"}, {"s3a://", "s3"}, {"gs://", "gcs"}, {"az://", "azure"}, {"abfss://", "azure"}};
 	for (auto &scheme : SCHEMES) {
 		if (StringUtil::StartsWith(uri, scheme[0])) {
 			return scheme[1];
@@ -151,12 +154,15 @@ shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context,
                                                          const string &hudi_options) {
 	HudiFileIo io {new HudiDuckDBFileIo {context.shared_from_this()}, HudiDuckDBRead, HudiDuckDBRelease};
 	HudiTable *table = nullptr;
+	int through_io = 0;
 	// The table owns `io.ctx` from here on, whether or not the open succeeds.
-	if (hudi_table_open_with_io(uri.c_str(), hudi_options.empty() ? nullptr : hudi_options.c_str(), &io, &table) !=
-	    0) {
+	if (hudi_table_open_with_io(uri.c_str(), hudi_options.empty() ? nullptr : hudi_options.c_str(), &io, &table,
+	                            &through_io) != 0) {
 		ThrowHudiError("read_hudi");
 	}
-	return make_shared_ptr<HudiTableHandle>(table);
+	auto handle = make_shared_ptr<HudiTableHandle>(table);
+	handle->duckdb_file_system = through_io != 0;
+	return handle;
 }
 
 } // namespace duckdb

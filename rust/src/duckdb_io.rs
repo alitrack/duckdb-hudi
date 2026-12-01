@@ -16,12 +16,14 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
+use hudi::error::CoreError;
 use hudi::object_store::path::Path;
 use hudi::object_store::{
     self, Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
     MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreScheme, PutMultipartOptions, PutOptions,
     PutPayload, PutResult,
 };
+use hudi::storage::error::StorageError;
 use url::{Position, Url};
 
 /// The read succeeded.
@@ -128,6 +130,8 @@ pub struct HudiReadSink {
     version: Option<String>,
     range: Range<u64>,
     data: Vec<u8>,
+    /// Whether `data` was handed to the engine to fill.
+    handed_out: bool,
     invalid_range: Option<BoxError>,
     error: Option<String>,
 }
@@ -140,6 +144,7 @@ impl HudiReadSink {
             version: None,
             range: 0..0,
             data: Vec::new(),
+            handed_out: false,
             invalid_range: None,
             error: None,
         }
@@ -184,9 +189,17 @@ impl HudiReadSink {
             .info
             .ok_or_else(|| IoFailure::Other("the engine read reported no file size".into()))?;
         let mut data = self.data;
-        // SAFETY: the capacity was reserved for exactly this range, and a read
-        // that reports success has written every byte of it.
-        unsafe { data.set_len((self.range.end - self.range.start) as usize) };
+        if !self.range.is_empty() {
+            if !self.handed_out {
+                return Err(IoFailure::Other(
+                    "the engine read reported success without reading the requested bytes".into(),
+                ));
+            }
+            // SAFETY: the capacity was reserved for exactly this range and handed
+            // to the engine, and a read that reports success has written every
+            // byte of it.
+            unsafe { data.set_len((self.range.end - self.range.start) as usize) };
+        }
         Ok(Fetched {
             size,
             last_modified_us,
@@ -200,7 +213,8 @@ impl HudiReadSink {
 /// Report the file's size and modification time (microseconds since the
 /// epoch). Returns 1 and fills `offset`, `len` and `buf` when the caller must
 /// copy `len` bytes starting at `offset` of the file into `buf`; returns 0 when
-/// no bytes are wanted. `buf` is uninitialized, and the read may report
+/// no bytes are wanted, or when an out-pointer is null, and then a read that
+/// wanted bytes fails. `buf` is uninitialized, and the read may report
 /// `HUDI_IO_OK` only after writing all `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_read_sink_set_info(
@@ -219,6 +233,7 @@ pub unsafe extern "C" fn hudi_read_sink_set_info(
             *offset = range.start;
             *len = (range.end - range.start) as usize;
             *buf = sink.data.as_mut_ptr();
+            sink.handed_out = true;
             1
         }
         _ => 0,
@@ -333,6 +348,18 @@ impl DuckDbObjectStore {
             version: None,
         }
     }
+}
+
+/// Whether `error` is an engine read that failed for a reason other than a
+/// missing file, which this store reports as a `Generic` error of its own.
+pub(crate) fn is_engine_read_failure(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Storage(StorageError::ObjectStoreError(object_store::Error::Generic {
+            store,
+            ..
+        })) if *store == STORE_NAME
+    )
 }
 
 fn to_object_store_error(location: &Path, failure: IoFailure) -> object_store::Error {
@@ -493,6 +520,7 @@ pub(crate) mod tests {
     pub(crate) struct MockIo {
         pub files: HashMap<String, Vec<u8>>,
         pub errors: HashMap<String, String>,
+        pub missing: Vec<String>,
         pub uris: Mutex<Vec<String>>,
         pub released: Arc<AtomicUsize>,
     }
@@ -512,7 +540,9 @@ pub(crate) mod tests {
         let local;
         let data = match io.files.get(&uri) {
             Some(data) => data,
-            None => match uri.starts_with('/').then(|| std::fs::read(&uri)) {
+            None => match (uri.starts_with('/') && !io.missing.contains(&uri))
+                .then(|| std::fs::read(&uri))
+            {
                 Some(Ok(bytes)) => {
                     local = bytes;
                     &local
@@ -730,6 +760,40 @@ pub(crate) mod tests {
         assert_eq!(listed.objects.len(), 1);
         store.delete(&path).await.unwrap();
         assert!(unsafe { &*mock }.uris.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_read_reporting_success_without_taking_the_buffer_fails() {
+        let null = std::ptr::null_mut();
+        let (mut offset, mut len) = (0u64, 0usize);
+        let mut sink = HudiReadSink::new(Request::Bytes(None));
+        let taken =
+            unsafe { hudi_read_sink_set_info(&mut sink, 10, 0, &mut offset, &mut len, null) };
+        assert_eq!(taken, 0);
+        let failure = sink.finish(HUDI_IO_OK).unwrap_err();
+        assert!(
+            matches!(&failure, IoFailure::Other(m) if m.contains("without reading")),
+            "{failure:?}"
+        );
+
+        let mut sink = HudiReadSink::new(Request::Bytes(Some(GetRange::Bounded(2..4))));
+        let taken = unsafe {
+            hudi_read_sink_set_info(&mut sink, 10, 0, null.cast(), null.cast(), null.cast())
+        };
+        assert_eq!(taken, 0);
+        assert!(sink.finish(HUDI_IO_OK).is_err());
+
+        // A read that wants no bytes succeeds without taking the buffer.
+        for (request, size) in [(Request::Head, 10), (Request::Bytes(None), 0)] {
+            let mut sink = HudiReadSink::new(request);
+            let taken = unsafe {
+                hudi_read_sink_set_info(&mut sink, size, 0, null.cast(), null.cast(), null.cast())
+            };
+            assert_eq!(taken, 0);
+            let fetched = sink.finish(HUDI_IO_OK).unwrap();
+            assert_eq!(fetched.size, size);
+            assert!(fetched.data.is_empty());
+        }
     }
 
     #[test]
