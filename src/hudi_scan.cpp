@@ -175,10 +175,9 @@ struct HudiScanGlobalState : public GlobalTableFunctionState {
 	shared_ptr<HudiPlanHandle> plan;
 	idx_t slice_count = 0;
 	atomic<idx_t> next_slice {0};
-	// Slices opened for reading, and slices started opening ahead; one opened
-	// ahead and dropped when the scan ends early counts only in the latter.
-	atomic<idx_t> slices_read {0};
 	atomic<idx_t> slices_opened_ahead {0};
+	// Whether a thread opens its next slice while it reads the current one.
+	bool read_ahead = true;
 	// An upper bound on the threads the scan runs on.
 	idx_t threads = 1;
 
@@ -235,6 +234,10 @@ static unique_ptr<GlobalTableFunctionState> HudiScanInitGlobal(ClientContext &co
 	result->slice_count = result->plan->Info().slice_count;
 	result->threads = MaxValue<idx_t>(
 	    MinValue<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads(), result->slice_count), 1);
+	Value read_ahead;
+	if (context.TryGetCurrentSetting("hudi_slice_readahead", read_ahead)) {
+		result->read_ahead = BooleanValue::Get(read_ahead);
+	}
 
 	// The scan reads the projected table columns; a virtual column (row id, or
 	// the empty column a count(*) projects) is filled in by the scan itself.
@@ -304,9 +307,13 @@ static unique_ptr<LocalTableFunctionState> HudiScanInitLocal(ExecutionContext &c
 // to whichever thread is free first; a slice already opened ahead can still
 // wait behind its thread's current slice while another thread runs out.
 static bool ClaimReadAhead(HudiScanGlobalState &global_state, idx_t &slice) {
+	if (!global_state.read_ahead) {
+		return false;
+	}
 	auto next = global_state.next_slice.load();
 	while (next < global_state.slice_count && global_state.slice_count - next >= 2 * global_state.threads) {
 		if (global_state.next_slice.compare_exchange_weak(next, next + 1)) {
+			global_state.slices_opened_ahead++;
 			slice = next;
 			return true;
 		}
@@ -326,7 +333,6 @@ static void StartReadAhead(HudiScanGlobalState &global_state, HudiScanLocalState
 		ThrowHudiError("hudi_scan");
 	}
 	local_state.pending = make_uniq<HudiSliceOpenHandle>(open);
-	global_state.slices_opened_ahead++;
 }
 
 // The next slice is opened ahead after a take, so at most one is pending, and
@@ -354,7 +360,6 @@ static bool OpenNextSlice(HudiScanGlobalState &global_state, HudiScanLocalState 
 			ThrowHudiError("hudi_scan");
 		}
 	}
-	global_state.slices_read++;
 	local_state.reader.Open(std::move(stream));
 	return true;
 }
@@ -449,10 +454,13 @@ static InsertionOrderPreservingMap<string> HudiScanToString(TableFunctionToStrin
 }
 
 // Called as each thread finishes the scan, and the profiler keeps the extra
-// info of whichever thread reports last, so it only carries counts that are
-// final by then: a thread finishes only after taking the slice it opened
-// ahead, and the last one after every slice is claimed. Rows are per thread,
-// which the profiler sums.
+// info of whichever thread flushes last, which need not be the last to
+// finish, so it only carries counts that are final once any thread finishes:
+// a thread finishes only when it holds no slice opened ahead and finds none
+// left to claim, so every slice is claimed by then (and one opened ahead is
+// counted as it is claimed), unless the scan ends early. A slice counts as
+// read once claimed, including one opened ahead and dropped when the scan
+// ends early. Rows are per thread, which the profiler sums.
 static void HudiScanGetMetrics(TableFunctionGetMetricsInput &input) {
 	if (!input.global_state) {
 		return;
@@ -461,7 +469,8 @@ static void HudiScanGetMetrics(TableFunctionGetMetricsInput &input) {
 	if (input.local_state) {
 		input.operator_metrics.rows_scanned = input.local_state->Cast<HudiScanLocalState>().rows_read;
 	}
-	input.operator_metrics.AddExtraInfo("Slices Read", to_string(global_state.slices_read.load()));
+	auto claimed = MinValue<idx_t>(global_state.next_slice.load(), global_state.slice_count);
+	input.operator_metrics.AddExtraInfo("Slices Read", to_string(claimed));
 	input.operator_metrics.AddExtraInfo("Slices Opened Ahead", to_string(global_state.slices_opened_ahead.load()));
 }
 
