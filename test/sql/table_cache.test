@@ -178,3 +178,92 @@ query IIIII
 SELECT count(*), sum(opens), sum(hits), sum(plans), sum(plan_hits) FROM hudi_table_cache();
 ----
 1	1	1	1	1
+
+# Two spellings of one location in one statement share the statement's pin, so
+# the second read neither opens the table nor checks its timeline.
+query II
+SELECT (SELECT count(*) FROM read_hudi('test/fixture/mor_v6_simplekeygen_nonhivestyle')), (SELECT count(*) FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/mor_v6_simplekeygen_nonhivestyle/'));
+----
+4	4
+
+query III
+SELECT count(*), sum(opens), sum(hits) FROM hudi_table_cache() WHERE contains(uri, 'mor_v6_simplekeygen_nonhivestyle');
+----
+1	1	0
+
+# A table keeps its 8 most recently used plans.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 1;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 2;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 3;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 4;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 5;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 6;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 7;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 8;
+----
+4
+
+query II
+SELECT plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+----
+8	0
+
+# Reusing `> 1` leaves `> 2` the least recently used plan, which the ninth drops.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 1;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 9;
+----
+4
+
+query II
+SELECT plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+----
+8	1
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 1;
+----
+4
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 2;
+----
+4
+
+query II
+SELECT plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+----
+8	2
