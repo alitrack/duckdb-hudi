@@ -144,8 +144,9 @@ the plans of a statement's scans run side by side. A scan waits for its plan
 when it first needs it: in join ordering when `hudi_row_estimate` is on, else
 at scan init or in EXPLAIN. A scan that pushdown skips (`WITH ORDINALITY`, or
 `filter_pushdown` in `disabled_optimizers`) plans when it first needs the plan.
-At most 8 plans run in the background at once in a process, and later ones
-wait for their turn.
+At most 8 plans run in the background at once in a process. A later one waits
+for its turn, unless it is needed first: then the scan, or the end of the
+query, makes it in place rather than wait behind other plans.
 
 A plan that fails in the background fails the query that started it with the
 planning error, and is not kept, so a later statement plans afresh. A plan
@@ -153,7 +154,8 @@ nobody reads (PREPARE, a statement that failed before its scan started) still
 runs to the end: DuckDB's end of the query waits for it, after the query
 commits or rolls back, and for a query DuckDB expands into several statements,
 after the last of them. So PREPARE reads storage and returns once its plans
-are made.
+are made. With the table cache on, an EXECUTE whose filters match reads the
+plan PREPARE kept.
 
 A later optimizer pass (filter statistics, the push into a materialized CTE)
 can add filters to a scan whose plan the first pass already started. The scan
@@ -291,8 +293,8 @@ string form for fixed-width numerics and ISO dates.
 - **Background plan failure** (`scripts/background_plan_failure.sh`): makes a
   partition unreadable while a statement plans in the background, restores it
   from the same CLI session, and checks the next statements read the table;
-  then checks that a PREPARE with the table cache off planned its read before
-  the partition directory lost read permission. Skipped as root.
+  then checks that EXECUTE reads the plan its PREPARE kept before the
+  partition directory lost read permission. Skipped as root.
 
   ```sh
   scripts/background_plan_failure.sh build/release/duckdb

@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use arrow::array::RecordBatchReader;
 use arrow::datatypes::{Schema, SchemaRef};
@@ -402,7 +402,16 @@ static BACKGROUND_PLANS: Semaphore = Semaphore::const_new(BACKGROUND_PLAN_LIMIT)
 
 /// A plan being made in the background by `hudi_plan_create_start`.
 pub struct HudiPendingPlan {
+    // Claimed by the task once it has a permit, or by `take` if it comes first.
+    request: Arc<Mutex<Option<PlanRequest>>>,
     task: JoinHandle<Result<HudiPlan, String>>,
+}
+
+fn claim(request: &Mutex<Option<PlanRequest>>) -> Option<PlanRequest> {
+    request
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
 }
 
 fn joined(outcome: Result<Result<HudiPlan, String>, JoinError>) -> Result<HudiPlan, String> {
@@ -417,8 +426,14 @@ fn joined(outcome: Result<Result<HudiPlan, String>, JoinError>) -> Result<HudiPl
 }
 
 impl HudiPendingPlan {
-    /// Wait for the plan and return it, or the error planning hit.
+    /// Wait for the plan and return it, or the error planning hit. A plan
+    /// still waiting for a permit is made here instead, so that a caller does
+    /// not wait behind other background plans.
     fn take(mut self) -> Result<HudiPlan, String> {
+        if let Some(request) = claim(&self.request) {
+            self.task.abort();
+            return request.plan();
+        }
         joined(kernel::runtime().block_on(&mut self.task))
     }
 }
@@ -434,7 +449,8 @@ impl Drop for HudiPendingPlan {
 /// Start planning as `hudi_plan_create` would, in the background, and write
 /// the handle into `out`. The handle holds what it needs of the table, so the
 /// table may be freed first. At most `BACKGROUND_PLAN_LIMIT` plans run at
-/// once, and a later one waits for its turn. Pass the handle to
+/// once, and a later one waits for its turn, or is made by
+/// `hudi_pending_plan_take` if that comes first. Pass the handle to
 /// `hudi_pending_plan_take`, or to `hudi_pending_plan_free` if the plan is not
 /// needed.
 #[no_mangle]
@@ -456,30 +472,37 @@ pub unsafe extern "C" fn hudi_plan_create_start(
         if out.is_null() {
             return Err("hudi_plan_create_start: out is null".into());
         }
-        let request = PlanRequest::new(table, args, filters, n_filters, WHAT)?;
+        let request = Arc::new(Mutex::new(Some(PlanRequest::new(
+            table, args, filters, n_filters, WHAT,
+        )?)));
+        let claimed = Arc::clone(&request);
         let task = kernel::runtime().spawn(async move {
             let permit = BACKGROUND_PLANS
                 .acquire()
                 .await
                 .map_err(|e| format!("hudi: planning did not start: {e}"))?;
+            let request = claim(&claimed).ok_or("hudi: the plan was taken before it started")?;
             // A blocking thread, not a runtime worker: planning blocks on the
             // runtime itself and holds the table's plan lock while it waits.
             // The permit goes with it, so a plan counts until it ends.
             joined(
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
+                    #[cfg(test)]
+                    let _running = tests::RunningPlan::enter();
                     request.plan()
                 })
                 .await,
             )
         });
-        *out = Box::into_raw(Box::new(HudiPendingPlan { task }));
+        *out = Box::into_raw(Box::new(HudiPendingPlan { request, task }));
         Ok(())
     })
 }
 
-/// Wait for `pending` and write its plan into `out`, or fail with the error
-/// `hudi_plan_create` would have reported. Consumes `pending` either way.
+/// Wait for `pending`, or make its plan here if it has not started, and write
+/// the plan into `out`, or fail with the error `hudi_plan_create` would have
+/// reported. Consumes `pending` either way.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_pending_plan_take(
     pending: *mut HudiPendingPlan,
@@ -664,7 +687,28 @@ pub unsafe extern "C" fn hudi_plan_slice_stream(
 mod tests {
     use super::*;
     use crate::kernel::tests::fixture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    static RUNNING_PLANS: AtomicUsize = AtomicUsize::new(0);
+    static PEAK_RUNNING_PLANS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts a background plan from when it has a permit until it ends.
+    pub(super) struct RunningPlan;
+
+    impl RunningPlan {
+        pub(super) fn enter() -> Self {
+            let running = RUNNING_PLANS.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK_RUNNING_PLANS.fetch_max(running, Ordering::SeqCst);
+            RunningPlan
+        }
+    }
+
+    impl Drop for RunningPlan {
+        fn drop(&mut self) {
+            RUNNING_PLANS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     const NO_ARGS: HudiReadArgs = HudiReadArgs {
         as_of: std::ptr::null(),
@@ -805,8 +849,37 @@ mod tests {
             assert_eq!(slices(plan), slices(first));
             unsafe { hudi_plan_free(plan) };
         }
+        // The plans of one table run one at a time, so without the limit they
+        // would all be running at once, most waiting for the table's plan lock.
+        let peak = PEAK_RUNNING_PLANS.load(Ordering::SeqCst);
+        assert!(peak <= BACKGROUND_PLAN_LIMIT, "{peak} plans ran at once");
         unsafe {
             hudi_plan_free(first);
+            hudi_table_free(table);
+        }
+    }
+
+    #[test]
+    fn pending_plan_taken_before_its_turn_is_made_in_place() {
+        let table = open("cow_v6_complexkeygen_hivestyle");
+        let mut created = std::ptr::null_mut();
+        let rc = unsafe { hudi_plan_create(table, &NO_ARGS, std::ptr::null(), 0, &mut created) };
+        assert_eq!(rc, 0, "{}", last_error());
+        // Every permit is held, as by other plans stuck on a slow store.
+        let held = kernel::runtime()
+            .block_on(BACKGROUND_PLANS.acquire_many(BACKGROUND_PLAN_LIMIT as u32))
+            .unwrap();
+        let pending = unsafe { Box::from_raw(start(table, &[])) };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let taker = std::thread::spawn(move || sender.send(pending.take()).unwrap());
+        let taken = receiver.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        taker.join().unwrap();
+        let plan = taken.expect("take waited for a permit").unwrap();
+        assert!(!slices(&plan).is_empty());
+        assert_eq!(slices(&plan), slices(created));
+        unsafe {
+            hudi_plan_free(created);
             hudi_table_free(table);
         }
     }

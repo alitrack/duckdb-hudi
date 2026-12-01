@@ -146,9 +146,7 @@ SELECT plans, plan_hits, running_plans FROM hudi_table_cache() WHERE ends_with(u
 
 # Without the cache, each read plans in the background over a table opened for
 # it alone, and keeps nothing for hudi_table_cache() to show, so these only
-# check that the uncached reads, failures, DESCRIBE and PREPARE work; that
-# PREPARE plans in the background here is checked by
-# scripts/background_plan_failure.sh.
+# check that the uncached reads, failures, DESCRIBE and PREPARE work.
 statement ok
 SET hudi_table_cache = false;
 

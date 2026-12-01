@@ -67,8 +67,9 @@ void hudi_plan_free(HudiPlan *plan);
 // hudi_pending_plan_free if the plan is not needed.
 int hudi_plan_create_start(const HudiTable *table, const HudiReadArgs *args, const HudiFilter *filters,
                            size_t n_filters, HudiPendingPlan **out);
-// Waits for the plan and writes it into out, or fails with the error
-// hudi_plan_create would have reported. Consumes pending either way.
+// Waits for the plan, or makes it here if it is still waiting for its turn,
+// and writes it into out, or fails with the error hudi_plan_create would have
+// reported. Consumes pending either way.
 int hudi_pending_plan_take(HudiPendingPlan *pending, HudiPlan **out);
 // Frees a handle that is not going to be taken.
 void hudi_pending_plan_free(HudiPendingPlan *pending);

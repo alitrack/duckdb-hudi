@@ -14,17 +14,26 @@ SELECT count(*) FROM read_hudi('test/fixture/cow_v6_nonpartitioned');
 ----
 4
 
+# Without filter pushdown the repeat read starts no plan in the background, so
+# it either reuses the kept plan (a plan hit) or makes its own (a foreground
+# plan).
+statement ok
+SET disabled_optimizers = 'filter_pushdown';
+
 query I
 SELECT count(*) FROM read_hudi('test/fixture/cow_v6_nonpartitioned');
 ----
 4
 
+statement ok
+RESET disabled_optimizers;
+
 # The repeat read reused the opened table and the plan the first read's filter
-# pushdown started; each read counts as a plan hit.
-query IIII
-SELECT opens, hits, plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_nonpartitioned');
+# pushdown started, which the first read took up as a plan hit.
+query IIIII
+SELECT opens, hits, plans, plan_hits, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_nonpartitioned');
 ----
-1	1	1	2
+1	1	1	2	0
 
 # Every read of a table in a statement shares the entry the statement's first
 # read of it checked, so the statement sees one snapshot of the table.
@@ -192,80 +201,98 @@ SELECT count(*), sum(opens), sum(hits) FROM hudi_table_cache() WHERE contains(ur
 ----
 1	1	0
 
-# A table keeps its 8 most recently used plans. Each read counts a plan hit,
-# whether it reuses a kept plan or takes the one its own pushdown started.
+# A table keeps its 8 most recently used plans. Without filter pushdown no
+# plan starts in the background, so each read either reuses a kept plan (a plan
+# hit) or makes its own (a foreground plan). No filter reaches the key then, so
+# the reads differ by `as_of`, each a time after the table's last commit.
+statement ok
+SET disabled_optimizers = 'filter_pushdown';
+
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 1;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000001');
 ----
 4
 
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 2;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000002');
 ----
 4
 
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 3;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000003');
 ----
 4
 
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 4;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000004');
 ----
 4
 
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 5;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000005');
 ----
 4
 
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 6;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000006');
 ----
 4
 
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 7;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000007');
 ----
 4
 
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 8;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000008');
 ----
 4
 
-query II
-SELECT plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+# Eight distinct reads, each planned by the read itself and kept.
+query III
+SELECT plans, plan_hits, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
 ----
-8	8
+8	0	8
 
-# Reusing `> 1` leaves `> 2` the least recently used plan, which the ninth drops.
+# Reusing `...001` leaves `...002` the least recently used plan, which the
+# ninth drops.
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 1;
-----
-4
-
-query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 9;
-----
-4
-
-query II
-SELECT plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
-----
-8	10
-
-query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 1;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000001');
 ----
 4
 
 query I
-SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 2;
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000009');
 ----
 4
 
-query II
-SELECT plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+query III
+SELECT plans, plan_hits, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
 ----
-8	12
+8	1	9
+
+# `...001` is kept, as it was used after `...002`, so reading it is a plan hit;
+# dropping the first plan made would have planned it again.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000001');
+----
+4
+
+query III
+SELECT plans, plan_hits, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+----
+8	2	9
+
+# `...002` was dropped, so reading it plans again.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle', as_of => '20250101000000002');
+----
+4
+
+query III
+SELECT plans, plan_hits, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+----
+8	2	10
+
+statement ok
+RESET disabled_optimizers;

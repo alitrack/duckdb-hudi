@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A background plan that fails in one statement does not fail a later one, and
-# PREPARE plans in the background also with the table cache off.
+# the plan a PREPARE makes in the background is kept for its EXECUTE.
 #
 # Copies a partitioned COW fixture and makes one partition unreadable, so
 # planning a read of it fails. Runs a statement that plans in the background (a
@@ -9,10 +9,11 @@
 # session with `.shell` and runs the reads again. The later reads must succeed,
 # as storage is healthy by then.
 #
-# Then, with hudi_table_cache off, PREPAREs a filtered read and takes read
-# permission off its partition directory, which stops a listing but not the
-# reading of a file whose path is known. EXECUTE must succeed, as PREPARE
-# planned the read, while the same read planned afresh must fail.
+# Then PREPAREs a filtered read and takes read permission off its partition
+# directory, which stops a listing but not the reading of a file whose path is
+# known. EXECUTE must succeed, as PREPARE planned the read and the table cache
+# kept the plan, while a read of that partition under other filters, which
+# plans afresh, must fail.
 #
 # Usage:
 #   scripts/background_plan_failure.sh [duckdb-bin]
@@ -36,7 +37,7 @@ TMP="$(mktemp -d)"
 trap 'chmod -R u+rwx "$TMP"; rm -rf "$TMP"' EXIT
 TMP="$(cd "$TMP" && pwd -P)"
 LOCKED="byteField=30/shortField=100"
-for t in filtered prepared uncached; do
+for t in filtered prepared kept; do
   cp -R "$ROOT/test/fixture/cow_v6_complexkeygen_hivestyle" "$TMP/$t"
 done
 
@@ -50,12 +51,11 @@ PREPARE whole AS SELECT 'prepared then all', count(*) FROM read_hudi('$TMP/prepa
 .shell chmod 755 '$TMP/prepared/$LOCKED'
 SELECT 'prepared then all', count(*) FROM read_hudi('$TMP/prepared');
 EXECUTE whole;
-SET hudi_table_cache = false;
-PREPARE uncached AS SELECT 'uncached prepared', count(*) FROM read_hudi('$TMP/uncached') WHERE "byteField" = 30;
-.shell chmod a-r '$TMP/uncached/$LOCKED'
-EXECUTE uncached;
-SELECT 'uncached', count(*) FROM read_hudi('$TMP/uncached') WHERE "byteField" = 30;
-.shell chmod 755 '$TMP/uncached/$LOCKED'
+PREPARE kept AS SELECT 'prepared kept', count(*) FROM read_hudi('$TMP/kept') WHERE "byteField" = 30;
+.shell chmod a-r '$TMP/kept/$LOCKED'
+EXECUTE kept;
+SELECT 'kept', count(*) FROM read_hudi('$TMP/kept') WHERE "byteField" = 30 AND "intField" > 0;
+.shell chmod 755 '$TMP/kept/$LOCKED'
 SQL
 )" || true
 # The path in a planning error differs per run.
@@ -65,11 +65,11 @@ want="planning failed: permission denied
 filtered,1
 prepared then all,4
 prepared then all,4
-uncached prepared,1
+prepared kept,1
 planning failed: permission denied"
 
 if [ "$got" = "$want" ]; then
-  echo "ok: a failed background plan does not fail a later statement, and PREPARE plans with the cache off"
+  echo "ok: a failed background plan does not fail a later statement, and EXECUTE reads the plan PREPARE kept"
 else
   echo "FAIL: background plan failure"
   echo "--- want"
