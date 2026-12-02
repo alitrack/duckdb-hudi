@@ -208,7 +208,7 @@ pub unsafe extern "C" fn hudi_table_is_current(table: *const HudiTable, out: *mu
         let marker = match table.marker.get() {
             Some(marker) => marker,
             None => {
-                let marker = TimelineMarker::new(&table.opened.table)?;
+                let marker = TimelineMarker::new(&table.opened)?;
                 table.marker.get_or_init(|| marker)
             }
         };
