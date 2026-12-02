@@ -16,7 +16,7 @@ use hudi::expr::filter::Filter;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::metadata::HUDI_METADATA_DIR;
-use hudi::object_store::{self, ObjectStore};
+use hudi::object_store::{self, ObjectStore, ObjectStoreScheme};
 use hudi::storage::Storage;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
@@ -175,9 +175,13 @@ pub fn open_table(
         .map(|io| engine_object_store(uri, &open_opts, io))
         .transpose()?;
     let engine_io = store.is_some();
+    // A URI or options no store can be built from are left to hudi-rs, which
+    // reports the same error.
+    let own_store = || remote_object_store(uri, &open_opts).ok().flatten();
+    let store = store.or_else(own_store);
     let failed = |e| format!("failed to open Hudi table at {uri}: {e}");
     let (table, engine_io) = match open(store) {
-        Err(e) if engine_io && is_engine_access_denied(&e) => match open(None) {
+        Err(e) if engine_io && is_engine_access_denied(&e) => match open(own_store()) {
             Ok(table) => (table, false),
             Err(fallback) => {
                 return Err(format!(
@@ -203,18 +207,95 @@ fn engine_object_store(
     open_opts: &[(String, String)],
     io: FileIo,
 ) -> Result<Arc<dyn ObjectStore>, String> {
-    let url = Url::parse(uri)
-        .or_else(|_| Url::from_directory_path(uri).map_err(|_| "not an absolute path"))
-        .map_err(|e| format!("hudi: invalid table URI {uri}: {e}"))?;
+    let url = table_url(uri)?;
     let root = store_root(&url)?;
     let options = fallback_storage_options(open_opts, std::env::vars());
-    let (fallback, _) = object_store::parse_url_opts(&url, options)
-        .map_err(|e| format!("failed to create storage for {uri}: {e}"))?;
-    Ok(Arc::new(DuckDbObjectStore::new(
-        root,
-        io,
-        Arc::from(fallback),
-    )))
+    let fallback = shared_object_store(&url, root.clone(), options)?;
+    Ok(Arc::new(DuckDbObjectStore::new(root, io, fallback)))
+}
+
+fn table_url(uri: &str) -> Result<Url, String> {
+    Url::parse(uri)
+        .or_else(|_| Url::from_directory_path(uri).map_err(|_| "not an absolute path"))
+        .map_err(|e| format!("hudi: invalid table URI {uri}: {e}"))
+}
+
+/// The store hudi-rs would build for a table at `uri`, through
+/// [`shared_object_store`], or `None` for a local table, which hudi-rs opens
+/// its own store for.
+fn remote_object_store(
+    uri: &str,
+    open_opts: &[(String, String)],
+) -> Result<Option<Arc<dyn ObjectStore>>, String> {
+    let url = table_url(uri)?;
+    if url.scheme() == "file" {
+        return Ok(None);
+    }
+    let root = store_root(&url)?;
+    let options = fallback_storage_options(open_opts, std::env::vars());
+    shared_object_store(&url, root, options).map(Some)
+}
+
+/// A store's identity: its root (scheme, authority and bucket) and the storage
+/// options it is built from, sorted.
+type StoreKey = (String, Vec<(String, String)>);
+
+type SharedStores = HashMap<StoreKey, Arc<dyn ObjectStore>>;
+
+/// Distinct stores kept before the cache starts over, so rotating credentials
+/// in a long-running process does not keep every old store alive.
+const MAX_SHARED_STORES: usize = 64;
+
+/// One object store, with its connection pool and credential cache, per
+/// [`StoreKey`], shared by the remote tables the process opens under that root
+/// with those options.
+static SHARED_STORES: OnceLock<Mutex<SharedStores>> = OnceLock::new();
+
+/// The store for `url` built from `options`, from [`SHARED_STORES`]. A GCS
+/// store is built afresh each time: it reads its credentials file once, when
+/// built, and a cached one would miss a new login or a rotated key.
+fn shared_object_store(
+    url: &Url,
+    root: String,
+    options: HashMap<String, String>,
+) -> Result<Arc<dyn ObjectStore>, String> {
+    let mut sorted: Vec<(String, String)> = options.into_iter().collect();
+    sorted.sort();
+    let build = |options: &[(String, String)]| {
+        object_store::parse_url_opts(url, options.iter().cloned())
+            .map(|(store, _)| Arc::<dyn ObjectStore>::from(store))
+            .map_err(|e| format!("failed to create storage for {url}: {e}"))
+    };
+    if matches!(
+        ObjectStoreScheme::parse(url),
+        Ok((ObjectStoreScheme::GoogleCloudStorage, _))
+    ) {
+        return build(&sorted);
+    }
+    let key = (root, sorted);
+    let stores = SHARED_STORES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(store) = stores
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(store.clone());
+    }
+    let store = build(&key.1)?;
+    let mut stores = stores.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(insert_bounded(&mut stores, key, store))
+}
+
+/// Keeps the first store inserted under `key` and returns it.
+fn insert_bounded(
+    stores: &mut SharedStores,
+    key: StoreKey,
+    store: Arc<dyn ObjectStore>,
+) -> Arc<dyn ObjectStore> {
+    if stores.len() >= MAX_SHARED_STORES && !stores.contains_key(&key) {
+        stores.clear();
+    }
+    stores.entry(key).or_insert(store).clone()
 }
 
 /// The storage options hudi-rs's table builder resolves: every option that is
@@ -1275,6 +1356,91 @@ mod tests {
             .expect(&error);
         let kernel = error.find("hoodie.properties not found").expect(&error);
         assert!(engine < reopen && reopen < kernel, "{error}");
+    }
+
+    #[test]
+    fn remote_tables_with_equal_options_share_one_store() {
+        let opts = |region: &str| vec![("aws_region".to_string(), region.to_string())];
+        let store = |uri: &str, region: &str| {
+            remote_object_store(uri, &opts(region))
+                .unwrap()
+                .expect("a remote store")
+        };
+        let first = store("s3://share-test-a/t1", "us-east-1");
+        assert!(Arc::ptr_eq(
+            &first,
+            &store("s3://share-test-a/other/t2", "us-east-1")
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &store("s3://share-test-b/t1", "us-east-1")
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &store("s3://share-test-a/t1", "us-west-2")
+        ));
+        assert!(!Arc::ptr_eq(
+            &store("gs://share-test-gcs/t1", "us-east-1"),
+            &store("gs://share-test-gcs/t1", "us-east-1")
+        ));
+        assert!(remote_object_store(&fixture("cow_v6_nonpartitioned"), &[])
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn shared_stores_start_over_past_the_cap() {
+        use hudi::object_store::memory::InMemory;
+
+        let key = |i: usize| (format!("s3://bucket-{i}"), Vec::new());
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut stores = SharedStores::new();
+        for i in 0..MAX_SHARED_STORES {
+            insert_bounded(&mut stores, key(i), store.clone());
+        }
+        insert_bounded(&mut stores, key(0), store.clone());
+        assert_eq!(stores.len(), MAX_SHARED_STORES);
+        insert_bounded(&mut stores, key(MAX_SHARED_STORES), store);
+        assert_eq!(stores.len(), 1);
+        assert!(stores.contains_key(&key(MAX_SHARED_STORES)));
+    }
+
+    /// A remote table opened without engine I/O reads through the process's
+    /// store for its root and options: the fixture is served from a local
+    /// directory at an `s3://` URI, which a store built for it could not reach.
+    #[test]
+    fn remote_open_reads_through_the_shared_store() {
+        use hudi::object_store::local::LocalFileSystem;
+
+        let dir = fixture("cow_v6_nonpartitioned");
+        let parent = std::path::Path::new(&dir).parent().unwrap();
+        let uri = "s3://shared-store-test/cow_v6_nonpartitioned";
+        let open_opts = vec![("shared.store.test".to_string(), "1".to_string())];
+        let mut options: Vec<(String, String)> =
+            fallback_storage_options(&open_opts, std::env::vars())
+                .into_iter()
+                .collect();
+        options.sort();
+        let key = ("s3://shared-store-test".to_string(), options);
+        SHARED_STORES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .insert(
+                key.clone(),
+                Arc::new(LocalFileSystem::new_with_prefix(parent).unwrap()),
+            );
+
+        let args = HudiQueryArgs {
+            hudi_options: Some("shared.store.test=1".to_string()),
+            ..Default::default()
+        };
+        let shared = hudi_read_batches(uri, &args);
+        SHARED_STORES.get().unwrap().lock().unwrap().remove(&key);
+        let shared = shared.expect("read through the shared store");
+        let local = hudi_read_batches(&dir, &HudiQueryArgs::default()).expect("local read");
+        assert!(total_rows(&local) > 0);
+        assert_eq!(total_rows(&shared), total_rows(&local));
     }
 
     #[test]
