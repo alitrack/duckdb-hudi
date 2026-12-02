@@ -17,6 +17,7 @@ use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::metadata::HUDI_METADATA_DIR;
 use hudi::object_store::{self, ObjectStore, ObjectStoreScheme};
+use hudi::storage::util::join_url_segments;
 use hudi::storage::Storage;
 use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
@@ -143,6 +144,9 @@ pub struct OpenedTable {
     pub hudi_options: Option<String>,
     /// Whether the table reads its files through the engine's file I/O.
     pub engine_io: bool,
+    /// The store the table was opened with, or `None` when hudi-rs built its
+    /// own.
+    store: Option<Arc<dyn ObjectStore>>,
     // The kernel's file-system view keeps the file groups each plan listed and
     // pruned, so plans of one table must not interleave.
     plan_lock: Mutex<()>,
@@ -180,22 +184,26 @@ pub fn open_table(
     let own_store = || remote_object_store(uri, &open_opts).ok().flatten();
     let store = store.or_else(own_store);
     let failed = |e| format!("failed to open Hudi table at {uri}: {e}");
-    let (table, engine_io) = match open(store) {
-        Err(e) if engine_io && is_engine_access_denied(&e) => match open(own_store()) {
-            Ok(table) => (table, false),
-            Err(fallback) => {
-                return Err(format!(
-                    "{}; opening it again with hudi-rs's own I/O also failed: {fallback}",
-                    failed(e)
-                ))
+    let (table, engine_io, store) = match open(store.clone()) {
+        Err(e) if engine_io && is_engine_access_denied(&e) => {
+            let own = own_store();
+            match open(own.clone()) {
+                Ok(table) => (table, false, own),
+                Err(fallback) => {
+                    return Err(format!(
+                        "{}; opening it again with hudi-rs's own I/O also failed: {fallback}",
+                        failed(e)
+                    ))
+                }
             }
-        },
-        opened => (opened.map_err(failed)?, engine_io),
+        }
+        opened => (opened.map_err(failed)?, engine_io, store),
     };
     Ok(OpenedTable {
         table,
         hudi_options: args.hudi_options,
         engine_io,
+        store,
         plan_lock: Mutex::new(()),
     })
 }
@@ -332,19 +340,44 @@ fn fallback_storage_options(
 /// directory is one storage request against the config, timeline and schema
 /// reads of an open.
 pub struct TimelineMarker {
-    storage: Arc<Storage>,
+    lister: TimelineLister,
     dir: String,
     files: Mutex<Option<Vec<(String, u64)>>>,
 }
 
+/// Lists the timeline directory through the store the table was opened with,
+/// so the check reuses its connections and credentials, or through a storage
+/// of its own for a table hudi-rs built its store for.
+enum TimelineLister {
+    Store(Arc<dyn ObjectStore>, object_store::path::Path),
+    Storage(Arc<Storage>),
+}
+
+/// The path of `relative` under the table in the store the table was opened
+/// with, addressed the way hudi-rs addresses that store.
+fn store_path(base_url: &Url, relative: &str) -> Result<object_store::path::Path, String> {
+    join_url_segments(base_url, &[relative])
+        .ok()
+        .and_then(|url| object_store::path::Path::from_url_path(url.path()).ok())
+        .ok_or_else(|| format!("hudi: cannot address {relative} under {base_url}"))
+}
+
 impl TimelineMarker {
-    pub fn new(table: &Table) -> Result<Self, String> {
+    pub fn new(opened: &OpenedTable) -> Result<Self, String> {
+        let table = &opened.table;
         let configs = Arc::new(HudiConfigs::new(table.hudi_options()));
         let dir = active_timeline_dir(&configs)?;
-        let storage = Storage::new(Arc::new(table.storage_options()), configs)
-            .map_err(|e| format!("hudi: cannot reach the table storage: {e}"))?;
+        let lister = match &opened.store {
+            Some(store) => {
+                TimelineLister::Store(store.clone(), store_path(&table.base_url(), &dir)?)
+            }
+            None => TimelineLister::Storage(
+                Storage::new(Arc::new(table.storage_options()), configs)
+                    .map_err(|e| format!("hudi: cannot reach the table storage: {e}"))?,
+            ),
+        };
         Ok(Self {
-            storage,
+            lister,
             dir,
             files: Mutex::new(None),
         })
@@ -388,12 +421,23 @@ impl TimelineMarker {
     }
 
     fn list(&self) -> Result<Vec<(String, u64)>, String> {
-        let mut files: Vec<(String, u64)> = runtime()
-            .block_on(self.storage.list_files(Some(self.dir.as_str())))
-            .map_err(|e| format!("failed to list the Hudi timeline: {e}"))?
-            .into_iter()
-            .map(|file| (file.name, file.size))
-            .collect();
+        let failed = |e: &dyn std::fmt::Display| format!("failed to list the Hudi timeline: {e}");
+        let mut files: Vec<(String, u64)> = match &self.lister {
+            TimelineLister::Store(store, dir) => runtime()
+                .block_on(store.list_with_delimiter(Some(dir)))
+                .map_err(|e| failed(&e))?
+                .objects
+                .into_iter()
+                .filter_map(|meta| Some((meta.location.filename()?.to_string(), meta.size)))
+                .filter(|(name, _)| !name.ends_with(".crc"))
+                .collect(),
+            TimelineLister::Storage(storage) => runtime()
+                .block_on(storage.list_files(Some(self.dir.as_str())))
+                .map_err(|e| failed(&e))?
+                .into_iter()
+                .map(|file| (file.name, file.size))
+                .collect(),
+        };
         files.sort_unstable();
         Ok(files)
     }
@@ -1607,7 +1651,7 @@ pub(crate) mod tests {
         let scratch = ScratchTable::new("after");
         scratch.hold(LATEST);
         let opened = open_table(&scratch.uri(), None, None).expect("open");
-        let marker = TimelineMarker::new(&opened.table).expect("marker");
+        let marker = TimelineMarker::new(&opened).expect("marker");
         assert_eq!(marker.dir, ".hoodie");
         assert!(marker.is_current(&opened.table).expect("check"));
         assert!(marker.is_current(&opened.table).expect("check"));
@@ -1617,7 +1661,7 @@ pub(crate) mod tests {
         assert!(!marker.is_current(&opened.table).expect("check"));
 
         let reopened = open_table(&scratch.uri(), None, None).expect("reopen");
-        let marker = TimelineMarker::new(&reopened.table).expect("marker");
+        let marker = TimelineMarker::new(&reopened).expect("marker");
         assert!(marker.is_current(&reopened.table).expect("check"));
     }
 
@@ -1626,7 +1670,7 @@ pub(crate) mod tests {
         let scratch = ScratchTable::new("before");
         scratch.hold(LATEST);
         let opened = open_table(&scratch.uri(), None, None).expect("open");
-        let marker = TimelineMarker::new(&opened.table).expect("marker");
+        let marker = TimelineMarker::new(&opened).expect("marker");
         scratch.complete(LATEST);
         assert!(!marker.is_current(&opened.table).expect("check"));
     }
@@ -1635,7 +1679,7 @@ pub(crate) mod tests {
     fn timeline_marker_reports_an_instant_rewritten_in_place() {
         let scratch = ScratchTable::new("rewritten");
         let opened = open_table(&scratch.uri(), None, None).expect("open");
-        let marker = TimelineMarker::new(&opened.table).expect("marker");
+        let marker = TimelineMarker::new(&opened).expect("marker");
         assert!(marker.is_current(&opened.table).expect("check"));
         let instant = scratch.table.join(".hoodie").join(LATEST);
         let mut bytes = std::fs::read(&instant).expect("read instant");
@@ -1653,10 +1697,50 @@ pub(crate) mod tests {
         assert!(opened.table.get_timeline().completed_commits.is_empty());
         let marker = TimelineMarker {
             dir: ".hoodie/no_such_dir".to_string(),
-            ..TimelineMarker::new(&opened.table).expect("marker")
+            ..TimelineMarker::new(&opened).expect("marker")
         };
         assert!(!marker.is_current(&opened.table).expect("check"));
         assert!(!marker.is_current(&opened.table).expect("check"));
+    }
+
+    #[test]
+    fn timeline_marker_lists_through_the_store_the_table_was_opened_with() {
+        let scratch = ScratchTable::new("store");
+        scratch.hold(LATEST);
+        let mut opened = open_table(&scratch.uri(), None, None).expect("open");
+        opened.store = Some(Arc::new(object_store::local::LocalFileSystem::new()));
+        let marker = TimelineMarker::new(&opened).expect("marker");
+        assert!(matches!(marker.lister, TimelineLister::Store(..)));
+        assert!(marker.is_current(&opened.table).expect("check"));
+
+        let crc = scratch.table.join(".hoodie").join(format!(".{LATEST}.crc"));
+        std::fs::write(crc, b"crc").expect("write checksum");
+        assert!(marker.is_current(&opened.table).expect("check"));
+
+        scratch.complete(LATEST);
+        assert!(!marker.is_current(&opened.table).expect("check"));
+    }
+
+    #[test]
+    fn timeline_marker_addresses_the_store_as_hudi_rs_does() {
+        for (base, dir, expected) in [
+            ("s3://bucket/warehouse/t", ".hoodie", "warehouse/t/.hoodie"),
+            ("s3://bucket", ".hoodie", ".hoodie"),
+            (
+                "https://s3data.s3.us-east-1.amazonaws.com/warehouse/t",
+                ".hoodie",
+                "warehouse/t/.hoodie",
+            ),
+            (
+                "gs://bucket/my%20t",
+                ".hoodie/timeline",
+                "my t/.hoodie/timeline",
+            ),
+            ("file:///tmp/a%25b/t", ".hoodie", "tmp/a%b/t/.hoodie"),
+        ] {
+            let url = Url::parse(base).unwrap();
+            assert_eq!(store_path(&url, dir).unwrap().as_ref(), expected, "{base}");
+        }
     }
 
     #[test]
@@ -1667,7 +1751,7 @@ pub(crate) mod tests {
             None,
         )
         .expect("open");
-        let marker = TimelineMarker::new(&opened.table).expect("marker");
+        let marker = TimelineMarker::new(&opened).expect("marker");
         assert_eq!(marker.dir, ".hoodie/timeline");
         assert!(marker.is_current(&opened.table).expect("check"));
     }
