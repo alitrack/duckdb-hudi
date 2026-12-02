@@ -27,16 +27,26 @@ static void SetError(HudiReadSink *sink, const string &message) {
 // NOT_FOUND for a missing file: an HTTP 404 (an HTTPException carries the
 // status in its extra info) or a local ENOENT. DENIED for an HTTP 401 or 403,
 // or a PermissionException (a file system disabled by DuckDB's configuration,
-// say). Server errors and timeouts stay errors.
+// say). CHANGED when the file is not the version the read was opened with: a
+// 412 for its If-Match, a 416 past its size, or httpfs's own version checks,
+// which report no status of their own. Server errors and timeouts stay errors.
 static int FailureStatus(const ErrorData &error) {
 	if (error.Type() == ExceptionType::PERMISSION) {
 		return HUDI_IO_DENIED;
+	}
+	auto &message = error.RawMessage();
+	if (StringUtil::Contains(message, "the remote file has changed") ||
+	    StringUtil::Contains(message, "do not match the version captured when it was opened")) {
+		return HUDI_IO_CHANGED;
 	}
 	auto &info = error.ExtraInfo();
 	auto status = info.find("status_code");
 	if (status != info.end()) {
 		if (status->second == "404") {
 			return HUDI_IO_NOT_FOUND;
+		}
+		if (status->second == "412" || status->second == "416") {
+			return HUDI_IO_CHANGED;
 		}
 		return status->second == "401" || status->second == "403" ? HUDI_IO_DENIED : HUDI_IO_ERROR;
 	}
@@ -66,6 +76,17 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 		info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
 		info.extended_info->options["validate_external_file_cache"] =
 		    Value::BOOLEAN(info.path.find("/.hoodie/") != string::npos);
+		uint64_t hinted_size = 0;
+		int64_t hinted_modified_us = 0;
+		const char *hinted_tag = nullptr;
+		size_t hinted_tag_len = 0;
+		if (hudi_read_sink_hint(sink, &hinted_size, &hinted_modified_us, &hinted_tag, &hinted_tag_len) == 1) {
+			// With all three, httpfs opens the file without a HEAD request.
+			auto &options = info.extended_info->options;
+			options["file_size"] = Value::UBIGINT(hinted_size);
+			options["last_modified"] = Value::TIMESTAMP(Timestamp::FromEpochMicroSeconds(hinted_modified_us));
+			options["etag"] = Value(string(hinted_tag, hinted_tag_len));
+		}
 		auto fs = CachingFileSystem::Get(*context);
 		auto flags = FileFlags::FILE_FLAGS_READ;
 		flags.SetRequestSizing(RequestSizing::BY_READER);
