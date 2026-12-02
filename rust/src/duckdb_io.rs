@@ -6,13 +6,17 @@
 //! [`HudiReadSink`], is told which bytes to copy, and copies them into a buffer
 //! the sink owns. Listing, writes, deletes and copies go to a fallback store
 //! built from the table URI and storage options the way hudi-rs builds its own.
+//! A file the store has just listed is read with the size, modification time
+//! and version tag the listing reported, so the engine need not ask the store
+//! for them before reading.
 #![allow(clippy::missing_safety_doc)]
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
@@ -20,8 +24,8 @@ use hudi::error::CoreError;
 use hudi::object_store::path::Path;
 use hudi::object_store::{
     self, Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
-    MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreScheme, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult,
+    MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, ObjectStoreScheme,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use url::{Position, Url};
 
@@ -34,6 +38,9 @@ pub const HUDI_IO_ERROR: i32 = 2;
 /// The engine may not read the file (an authorization failure); the message is
 /// in the sink.
 pub const HUDI_IO_DENIED: i32 = 3;
+/// The file is not the version the read was offered (see
+/// `hudi_read_sink_hint`); the message is in the sink.
+pub const HUDI_IO_CHANGED: i32 = 4;
 
 /// Read `uri` (NUL-terminated) into `sink`. Called from tokio blocking threads,
 /// concurrently, so it must be thread-safe.
@@ -79,8 +86,13 @@ impl FileIo {
         Ok(owned)
     }
 
-    fn read(&self, uri: &CString, request: Request) -> Result<Fetched, IoFailure> {
-        let mut sink = HudiReadSink::new(request);
+    fn read(
+        &self,
+        uri: &CString,
+        request: Request,
+        hint: Option<Hint>,
+    ) -> Result<Fetched, IoFailure> {
+        let mut sink = HudiReadSink::new(request, hint);
         let status = unsafe { (self.read)(self.ctx, uri.as_ptr(), &mut sink) };
         sink.finish(status)
     }
@@ -107,6 +119,142 @@ enum Request {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// What a listing reported for a file, offered to the engine's read so it can
+/// skip asking the store for it.
+#[derive(Clone, Debug, PartialEq)]
+struct Hint {
+    size: u64,
+    last_modified_us: i64,
+    version: String,
+}
+
+/// How long a listing's report is offered: long enough for the reads of the
+/// plan that listed the file.
+const HINT_TTL: Duration = Duration::from_secs(10);
+
+/// Entries kept before the maps start over, bounding their memory.
+const MAX_HINTS: usize = 16_384;
+
+/// Whether Hudi writes `location` once and never rewrites it in place: data
+/// files, completed instants and metadata-table partition files. Table configs
+/// and the timeline history's version files under `.hoodie/` change in place.
+fn written_once(location: &Path) -> bool {
+    let parts: Vec<_> = location.parts().collect();
+    let Some(at) = parts.iter().position(|p| p.as_ref() == ".hoodie") else {
+        return true;
+    };
+    match &parts[at + 1..] {
+        [name] => name.as_ref().starts_with(|c: char| c.is_ascii_digit()),
+        [dir, _] if dir.as_ref() == "timeline" => true,
+        [dir, partition, _, ..] => dir.as_ref() == "metadata" && partition.as_ref() != ".hoodie",
+        _ => false,
+    }
+}
+
+/// What listings reported, offered to the engine's reads, and the files whose
+/// hinted read failed, which are read from the fallback store from then on.
+#[derive(Default)]
+struct Hints {
+    enabled: bool,
+    state: Mutex<HintState>,
+}
+
+#[derive(Default)]
+struct HintState {
+    listed: HashMap<Path, (Hint, Instant)>,
+    /// Hintable files the engine has returned bytes or metadata of.
+    read: HashSet<Path>,
+    bypassed: HashSet<Path>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Lookup {
+    Hint(Hint),
+    Unknown,
+    Bypassed,
+}
+
+impl Hints {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            state: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HintState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record(&self, meta: &ObjectMeta) {
+        let Some(version) = meta.e_tag.clone() else {
+            return;
+        };
+        if !self.enabled || !written_once(&meta.location) {
+            return;
+        }
+        let hint = Hint {
+            size: meta.size,
+            last_modified_us: meta.last_modified.timestamp_micros(),
+            version,
+        };
+        let mut state = self.state();
+        if state.listed.len() >= MAX_HINTS && !state.listed.contains_key(&meta.location) {
+            state.listed.clear();
+        }
+        state
+            .listed
+            .insert(meta.location.clone(), (hint, Instant::now()));
+    }
+
+    fn lookup(&self, location: &Path) -> Lookup {
+        self.lookup_at(location, Instant::now())
+    }
+
+    fn lookup_at(&self, location: &Path, now: Instant) -> Lookup {
+        let mut state = self.state();
+        if state.bypassed.contains(location) {
+            return Lookup::Bypassed;
+        }
+        match state.listed.get(location) {
+            Some((hint, at)) if now.duration_since(*at) < HINT_TTL => Lookup::Hint(hint.clone()),
+            Some(_) => {
+                state.listed.remove(location);
+                Lookup::Unknown
+            }
+            None => Lookup::Unknown,
+        }
+    }
+
+    fn forget(&self, location: &Path) {
+        self.state().listed.remove(location);
+    }
+
+    fn mark_read(&self, location: &Path) {
+        if !self.enabled || !written_once(location) {
+            return;
+        }
+        let mut state = self.state();
+        if state.read.len() >= MAX_HINTS && !state.read.contains(location) {
+            state.read.clear();
+        }
+        state.read.insert(location.clone());
+    }
+
+    fn was_read(&self, location: &Path) -> bool {
+        self.state().read.contains(location)
+    }
+
+    fn bypass(&self, location: &Path) {
+        let mut state = self.state();
+        state.listed.remove(location);
+        if state.bypassed.len() >= MAX_HINTS {
+            state.bypassed.clear();
+        }
+        state.bypassed.insert(location.clone());
+    }
+}
+
 /// What the engine reported for one read.
 #[derive(Debug)]
 struct Fetched {
@@ -122,6 +270,7 @@ enum IoFailure {
     NotFound(String),
     Denied(String),
     InvalidRange(BoxError),
+    Changed(String),
     Other(String),
 }
 
@@ -129,6 +278,7 @@ enum IoFailure {
 /// functions on it during its read callback, on the same thread.
 pub struct HudiReadSink {
     request: Request,
+    hint: Option<Hint>,
     info: Option<(u64, i64)>,
     version: Option<String>,
     range: Range<u64>,
@@ -140,9 +290,10 @@ pub struct HudiReadSink {
 }
 
 impl HudiReadSink {
-    fn new(request: Request) -> Self {
+    fn new(request: Request, hint: Option<Hint>) -> Self {
         Self {
             request,
+            hint,
             info: None,
             version: None,
             range: 0..0,
@@ -184,6 +335,7 @@ impl HudiReadSink {
             HUDI_IO_OK => {}
             HUDI_IO_NOT_FOUND => return Err(IoFailure::NotFound(message())),
             HUDI_IO_DENIED => return Err(IoFailure::Denied(message())),
+            HUDI_IO_CHANGED => return Err(IoFailure::Changed(message())),
             _ => return Err(IoFailure::Other(message())),
         }
         if let Some(e) = self.invalid_range {
@@ -244,6 +396,32 @@ pub unsafe extern "C" fn hudi_read_sink_set_info(
     }
 }
 
+/// The size, modification time (microseconds since the epoch) and version tag
+/// a listing reported for the file. Returns 1 and fills the out-pointers when
+/// there is one; the engine may then open the file without asking the store
+/// for them. `tag` points into the sink and stays valid for the read. Returns 0
+/// when there is none or an out-pointer is null.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_read_sink_hint(
+    sink: *const HudiReadSink,
+    size: *mut u64,
+    last_modified_us: *mut i64,
+    tag: *mut *const c_char,
+    tag_len: *mut usize,
+) -> i32 {
+    let Some(hint) = sink.as_ref().and_then(|sink| sink.hint.as_ref()) else {
+        return 0;
+    };
+    if size.is_null() || last_modified_us.is_null() || tag.is_null() || tag_len.is_null() {
+        return 0;
+    }
+    *size = hint.size;
+    *last_modified_us = hint.last_modified_us;
+    *tag = hint.version.as_ptr() as *const c_char;
+    *tag_len = hint.version.len();
+    1
+}
+
 /// Record the file's version tag (an ETag for S3).
 #[no_mangle]
 pub unsafe extern "C" fn hudi_read_sink_set_version(
@@ -299,6 +477,7 @@ pub struct DuckDbObjectStore {
     root: String,
     io: Arc<FileIo>,
     fallback: Arc<dyn ObjectStore>,
+    hints: Arc<Hints>,
 }
 
 impl DuckDbObjectStore {
@@ -310,10 +489,16 @@ impl DuckDbObjectStore {
         } else {
             root
         };
+        // httpfs checks a hinted read against the hint's ETag and fails it when
+        // the file has changed; other engine file systems may not.
+        let hinted = ["s3://", "s3a://", "gs://"]
+            .iter()
+            .any(|scheme| root.starts_with(scheme));
         Self {
             root,
             io: Arc::new(io),
             fallback,
+            hints: Arc::new(Hints::new(hinted)),
         }
     }
 
@@ -327,18 +512,74 @@ impl DuckDbObjectStore {
         })
     }
 
-    async fn fetch(&self, location: &Path, request: Request) -> object_store::Result<Fetched> {
-        let uri = self.uri_of(location)?;
+    /// Read `location` through the engine, offering what a fresh listing
+    /// reported for it. `None` when the file is to be read from the fallback
+    /// store instead: a read offered the listing's report found the file
+    /// changed before the engine returned anything of it, and the engine may
+    /// keep that report for the rest of its query (httpfs's per-query metadata
+    /// cache), so a second engine read would fail the same way. Once the engine
+    /// has returned part of the file, finding it changed fails the read, since
+    /// that part may belong to the earlier version.
+    async fn fetch(
+        &self,
+        location: &Path,
+        request: Request,
+    ) -> object_store::Result<Option<Fetched>> {
+        let hint = match self.hints.lookup(location) {
+            Lookup::Bypassed => return Ok(None),
+            Lookup::Hint(hint) => Some(hint),
+            Lookup::Unknown => None,
+        };
+        let hinted = hint.is_some();
+        match self.fetch_with(location, request, hint).await {
+            Ok(fetched) => {
+                self.hints.mark_read(location);
+                Ok(Some(fetched))
+            }
+            Err(IoFailure::Changed(_) | IoFailure::InvalidRange(_))
+                if hinted && !self.hints.was_read(location) =>
+            {
+                self.hints.bypass(location);
+                Ok(None)
+            }
+            Err(failure) => {
+                if hinted && matches!(failure, IoFailure::Changed(_)) {
+                    self.hints.forget(location);
+                }
+                Err(to_object_store_error(location, failure))
+            }
+        }
+    }
+
+    async fn fetch_with(
+        &self,
+        location: &Path,
+        request: Request,
+        hint: Option<Hint>,
+    ) -> Result<Fetched, IoFailure> {
+        let uri = self
+            .uri_of(location)
+            .map_err(|e| IoFailure::Other(e.to_string()))?;
         let io = Arc::clone(&self.io);
         // The engine's read blocks, so it runs on the blocking pool rather than
         // on a runtime worker.
-        let outcome = tokio::task::spawn_blocking(move || io.read(&uri, request))
+        tokio::task::spawn_blocking(move || io.read(&uri, request, hint))
             .await
-            .map_err(|e| object_store::Error::Generic {
-                store: STORE_NAME,
-                source: Box::new(e),
-            })?;
-        outcome.map_err(|failure| to_object_store_error(location, failure))
+            .map_err(|e| IoFailure::Other(e.to_string()))?
+    }
+
+    fn recording(
+        &self,
+        listing: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let hints = Arc::clone(&self.hints);
+        listing
+            .inspect(move |meta| {
+                if let Ok(meta) = meta {
+                    hints.record(meta);
+                }
+            })
+            .boxed()
     }
 
     fn meta(location: &Path, fetched: &Fetched) -> ObjectMeta {
@@ -387,7 +628,7 @@ fn to_object_store_error(location: &Path, failure: IoFailure) -> object_store::E
             store: STORE_NAME,
             source,
         },
-        IoFailure::Other(message) => object_store::Error::Generic {
+        IoFailure::Changed(message) | IoFailure::Other(message) => object_store::Error::Generic {
             store: STORE_NAME,
             source: format!("{location}: {message}").into(),
         },
@@ -450,7 +691,9 @@ impl ObjectStore for DuckDbObjectStore {
         } else {
             Request::Bytes(options.range.clone())
         };
-        let fetched = self.fetch(location, request).await?;
+        let Some(fetched) = self.fetch(location, request).await? else {
+            return self.fallback.get_opts(location, options).await;
+        };
         let meta = Self::meta(location, &fetched);
         let range = fetched.range.clone();
         let bytes = Bytes::from(fetched.data);
@@ -476,10 +719,11 @@ impl ObjectStore for DuckDbObjectStore {
                 if range.is_empty() {
                     return Ok(Bytes::new());
                 }
-                let fetched = self
-                    .fetch(location, Request::Bytes(Some(GetRange::Bounded(range))))
-                    .await?;
-                Ok(Bytes::from(fetched.data))
+                let request = Request::Bytes(Some(GetRange::Bounded(range.clone())));
+                match self.fetch(location, request).await? {
+                    Some(fetched) => Ok(Bytes::from(fetched.data)),
+                    None => self.fallback.get_range(location, range).await,
+                }
             },
             object_store::OBJECT_STORE_COALESCE_DEFAULT,
         )
@@ -494,7 +738,7 @@ impl ObjectStore for DuckDbObjectStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.fallback.list(prefix)
+        self.recording(self.fallback.list(prefix))
     }
 
     fn list_with_offset(
@@ -502,11 +746,16 @@ impl ObjectStore for DuckDbObjectStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.fallback.list_with_offset(prefix, offset)
+        self.recording(self.fallback.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.fallback.list_with_delimiter(prefix).await
+        let listed = self.fallback.list_with_delimiter(prefix).await?;
+        listed
+            .objects
+            .iter()
+            .for_each(|meta| self.hints.record(meta));
+        Ok(listed)
     }
 
     async fn copy_opts(
@@ -539,6 +788,13 @@ pub(crate) mod tests {
         pub missing: Vec<String>,
         pub uris: Mutex<Vec<String>>,
         pub released: Arc<AtomicUsize>,
+        /// Fail a read of these URIs that comes with a hint, as a conditional
+        /// read of a file changed since its listing would.
+        pub changed: Vec<String>,
+        /// Hinted reads of a `changed` URI that succeed before the change.
+        pub changed_after: usize,
+        /// The hint each read came with: size, modification time and tag.
+        pub hints: Mutex<Vec<Option<(u64, i64, String)>>>,
     }
 
     unsafe extern "C" fn mock_read(
@@ -548,7 +804,25 @@ pub(crate) mod tests {
     ) -> i32 {
         let io = &*(ctx as *const MockIo);
         let uri = CStr::from_ptr(uri).to_str().unwrap().to_string();
-        io.uris.lock().unwrap().push(uri.clone());
+        let earlier_reads = {
+            let mut uris = io.uris.lock().unwrap();
+            uris.push(uri.clone());
+            uris.iter().filter(|u| **u == uri).count() - 1
+        };
+        let (mut size, mut modified, mut tag, mut tag_len) = (0, 0, std::ptr::null(), 0);
+        let hint = (hudi_read_sink_hint(sink, &mut size, &mut modified, &mut tag, &mut tag_len)
+            == 1)
+            .then(|| {
+                let tag = std::slice::from_raw_parts(tag as *const u8, tag_len);
+                (size, modified, String::from_utf8(tag.to_vec()).unwrap())
+            });
+        let hinted = hint.is_some();
+        io.hints.lock().unwrap().push(hint);
+        if hinted && io.changed.contains(&uri) && earlier_reads >= io.changed_after {
+            let message = "precondition failed";
+            hudi_read_sink_set_error(sink, message.as_ptr() as *const c_char, message.len());
+            return HUDI_IO_CHANGED;
+        }
         if let Some(message) = io.errors.get(&uri) {
             hudi_read_sink_set_error(sink, message.as_ptr() as *const c_char, message.len());
             return HUDI_IO_ERROR;
@@ -803,7 +1077,7 @@ pub(crate) mod tests {
     fn a_read_reporting_success_without_taking_the_buffer_fails() {
         let null = std::ptr::null_mut();
         let (mut offset, mut len) = (0u64, 0usize);
-        let mut sink = HudiReadSink::new(Request::Bytes(None));
+        let mut sink = HudiReadSink::new(Request::Bytes(None), None);
         let taken =
             unsafe { hudi_read_sink_set_info(&mut sink, 10, 0, &mut offset, &mut len, null) };
         assert_eq!(taken, 0);
@@ -813,7 +1087,7 @@ pub(crate) mod tests {
             "{failure:?}"
         );
 
-        let mut sink = HudiReadSink::new(Request::Bytes(Some(GetRange::Bounded(2..4))));
+        let mut sink = HudiReadSink::new(Request::Bytes(Some(GetRange::Bounded(2..4))), None);
         let taken = unsafe {
             hudi_read_sink_set_info(&mut sink, 10, 0, null.cast(), null.cast(), null.cast())
         };
@@ -822,7 +1096,7 @@ pub(crate) mod tests {
 
         // A read that wants no bytes succeeds without taking the buffer.
         for (request, size) in [(Request::Head, 10), (Request::Bytes(None), 0)] {
-            let mut sink = HudiReadSink::new(request);
+            let mut sink = HudiReadSink::new(request, None);
             let taken = unsafe {
                 hudi_read_sink_set_info(&mut sink, size, 0, null.cast(), null.cast(), null.cast())
             };
@@ -852,5 +1126,262 @@ pub(crate) mod tests {
         io.read = None;
         assert!(unsafe { FileIo::take(&io) }.is_err());
         assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
+
+    /// A store over `mock` whose listings come from an in-memory store holding
+    /// `files`, under the root `s3://bucket`.
+    async fn listed_store(
+        mock: MockIo,
+        files: &[(&str, &[u8])],
+    ) -> (DuckDbObjectStore, *const MockIo, Vec<ObjectMeta>) {
+        let listing = Arc::new(InMemory::new());
+        for (path, data) in files {
+            listing
+                .put(&Path::from(*path), data.to_vec().into())
+                .await
+                .unwrap();
+        }
+        let metas = listing.list(None).map(Result::unwrap).collect().await;
+        let (io, ptr) = mock_file_io(mock);
+        let io = unsafe { FileIo::take(&io) }.unwrap();
+        (
+            DuckDbObjectStore::new("s3://bucket".into(), io, listing),
+            ptr,
+            metas,
+        )
+    }
+
+    fn expected_hint(meta: &ObjectMeta) -> Option<(u64, i64, String)> {
+        Some((
+            meta.size,
+            meta.last_modified.timestamp_micros(),
+            meta.e_tag.clone().unwrap(),
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_file_is_read_with_what_its_listing_reported() {
+        let mut mock = MockIo::default();
+        mock.files
+            .insert("s3://bucket/t/a".into(), b"aaaa".to_vec());
+        mock.files.insert("s3://bucket/t/b".into(), b"bb".to_vec());
+        mock.files.insert("s3://bucket/u/c".into(), b"c".to_vec());
+        let (store, mock, metas) = listed_store(mock, &[("t/a", b"aaaa"), ("t/b", b"bb")]).await;
+
+        // Not listed yet: read without a hint.
+        store.get(&Path::from("t/a")).await.unwrap();
+        let listed: Vec<_> = store
+            .list(Some(&Path::from("t")))
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert_eq!(listed.len(), 2);
+        store.get(&Path::from("t/a")).await.unwrap();
+        store.get_range(&Path::from("t/b"), 0..1).await.unwrap();
+        // Never listed.
+        store.get(&Path::from("u/c")).await.unwrap();
+
+        let meta = |path: &str| metas.iter().find(|m| m.location.as_ref() == path).unwrap();
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        assert_eq!(
+            hints,
+            vec![
+                None,
+                expected_hint(meta("t/a")),
+                expected_hint(meta("t/b")),
+                None
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delimited_listing_also_offers_its_files() {
+        let mut mock = MockIo::default();
+        mock.files
+            .insert("s3://bucket/t/a".into(), b"aaaa".to_vec());
+        let (store, mock, metas) = listed_store(mock, &[("t/a", b"aaaa"), ("t/d/x", b"x")]).await;
+
+        let listed = store
+            .list_with_delimiter(Some(&Path::from("t")))
+            .await
+            .unwrap();
+        assert_eq!(listed.objects.len(), 1);
+        store.get(&Path::from("t/a")).await.unwrap();
+
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        let meta = metas.iter().find(|m| m.location.as_ref() == "t/a").unwrap();
+        assert_eq!(hints, vec![expected_hint(meta)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_changed_since_its_listing_is_read_from_the_fallback_store() {
+        let mut mock = MockIo::default();
+        mock.files
+            .insert("s3://bucket/t/a".into(), b"AAAA".to_vec());
+        mock.changed.push("s3://bucket/t/a".into());
+        let (store, mock, metas) = listed_store(mock, &[("t/a", b"aaaa")]).await;
+        let _: Vec<_> = store.list(None).collect().await;
+
+        // The engine's hinted read fails; the fallback store serves this read
+        // and the later ones, which never reach the engine again.
+        let read = store.get(&Path::from("t/a")).await.unwrap();
+        assert_eq!(read.bytes().await.unwrap().as_ref(), b"aaaa");
+        let ranges = store
+            .get_ranges(&Path::from("t/a"), &[0..2, 3..4])
+            .await
+            .unwrap();
+        assert_eq!(ranges, vec![Bytes::from("aa"), Bytes::from("a")]);
+        let _: Vec<_> = store.list(None).collect().await;
+        store.get(&Path::from("t/a")).await.unwrap();
+
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        assert_eq!(hints, vec![expected_hint(&metas[0])]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_changes_after_a_hinted_read_fails_the_read() {
+        let mut mock = MockIo::default();
+        mock.files
+            .insert("s3://bucket/t/a".into(), b"aaaa".to_vec());
+        mock.changed.push("s3://bucket/t/a".into());
+        mock.changed_after = 1;
+        let (store, mock, metas) = listed_store(mock, &[("t/a", b"aaaa")]).await;
+        let _: Vec<_> = store.list(None).collect().await;
+
+        // The first piece came from the listed version, so the second must not
+        // come from whatever the fallback store now holds.
+        store.get_range(&Path::from("t/a"), 0..2).await.unwrap();
+        let err = store.get_range(&Path::from("t/a"), 2..4).await.unwrap_err();
+        assert!(err.to_string().contains("precondition failed"), "{err}");
+        // The hint is dropped, so the next read asks the engine without one.
+        store.get(&Path::from("t/a")).await.unwrap();
+
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        let hint = expected_hint(&metas[0]);
+        assert_eq!(hints, vec![hint.clone(), hint, None]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_read_before_its_listing_that_then_changes_fails_the_read() {
+        let mut mock = MockIo::default();
+        mock.files
+            .insert("s3://bucket/t/a".into(), b"aaaa".to_vec());
+        mock.changed.push("s3://bucket/t/a".into());
+        mock.changed_after = 1;
+        let (store, mock, metas) = listed_store(mock, &[("t/a", b"aaaa")]).await;
+
+        store.get_range(&Path::from("t/a"), 0..2).await.unwrap();
+        // A second listing does not make a later read the first.
+        for _ in 0..2 {
+            let _: Vec<_> = store.list(None).collect().await;
+        }
+        let err = store.get_range(&Path::from("t/a"), 2..4).await.unwrap_err();
+        assert!(err.to_string().contains("precondition failed"), "{err}");
+
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        assert_eq!(hints, vec![None, expected_hint(&metas[0])]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hinted_read_that_fails_otherwise_is_not_retried_elsewhere() {
+        let mut mock = MockIo::default();
+        mock.errors
+            .insert("s3://bucket/t/a".into(), "503 slow down".into());
+        let (store, mock, metas) = listed_store(mock, &[("t/a", b"aaaa")]).await;
+        let _: Vec<_> = store.list(None).collect().await;
+
+        for _ in 0..2 {
+            let err = store.get(&Path::from("t/a")).await.unwrap_err();
+            assert!(err.to_string().contains("503 slow down"), "{err}");
+        }
+
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        let hint = expected_hint(&metas[0]);
+        assert_eq!(hints, vec![hint.clone(), hint]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_stores_whose_engine_reads_check_the_tag_are_offered_hints() {
+        for (root, offered) in [
+            ("s3://bucket", true),
+            ("s3a://bucket", true),
+            ("gs://bucket", true),
+            ("az://container", false),
+            ("abfss://container@account.dfs.core.windows.net", false),
+            ("file://", false),
+        ] {
+            let listing = Arc::new(InMemory::new());
+            listing
+                .put(&Path::from("t/a"), b"aaaa".to_vec().into())
+                .await
+                .unwrap();
+            let (io, _) = mock_file_io(MockIo::default());
+            let io = unsafe { FileIo::take(&io) }.unwrap();
+            let store = DuckDbObjectStore::new(root.into(), io, listing);
+            let _: Vec<_> = store.list(None).collect().await;
+            let hinted = matches!(store.hints.lookup(&Path::from("t/a")), Lookup::Hint(_));
+            assert_eq!(hinted, offered, "{root}");
+        }
+    }
+
+    #[test]
+    fn only_files_hudi_writes_once_are_hinted() {
+        for (path, once) in [
+            ("t/p=1/f1_0-1-1_20240101.parquet", true),
+            ("t/p=1/.f1_20240101.log.1_0-1-1", true),
+            ("t/.hoodie/20240418173551906.commit", true),
+            (
+                "t/.hoodie/timeline/20240418173551906_20240418173552000.commit",
+                true,
+            ),
+            (
+                "t/.hoodie/metadata/files/files-0000-0_0-6-5_00000000000000000.hfile",
+                true,
+            ),
+            (
+                "t/.hoodie/metadata/files/.files-0000-0_00000000000000000.log.1_0-0-0",
+                true,
+            ),
+            ("t/.hoodie/hoodie.properties", false),
+            ("t/.hoodie/hoodie.properties.backup", false),
+            ("t/.hoodie/timeline/history/_version_", false),
+            ("t/.hoodie/metadata/.hoodie/hoodie.properties", false),
+            ("t/.hoodie/.aux/ckp_meta/x", false),
+        ] {
+            assert_eq!(written_once(&Path::from(path)), once, "{path}");
+        }
+    }
+
+    #[test]
+    fn hints_expire_and_start_over_past_the_cap() {
+        let hints = Hints::new(true);
+        let meta = |i: usize| ObjectMeta {
+            location: Path::from(format!("f{i}")),
+            last_modified: Default::default(),
+            size: 1,
+            e_tag: Some("\"t\"".into()),
+            version: None,
+        };
+        let hinted = |hints: &Hints, i: usize| {
+            matches!(hints.lookup(&Path::from(format!("f{i}"))), Lookup::Hint(_))
+        };
+        hints.record(&ObjectMeta {
+            e_tag: None,
+            ..meta(0)
+        });
+        assert!(!hinted(&hints, 0), "no tag, no hint");
+
+        for i in 0..MAX_HINTS {
+            hints.record(&meta(i));
+        }
+        assert!(hinted(&hints, 0));
+        hints.record(&meta(MAX_HINTS));
+        assert!(!hinted(&hints, 0));
+        assert!(hinted(&hints, MAX_HINTS));
+
+        let later = Instant::now() + HINT_TTL;
+        let last = Path::from(format!("f{MAX_HINTS}"));
+        assert_eq!(hints.lookup_at(&last, later), Lookup::Unknown);
+        assert!(!hinted(&hints, MAX_HINTS), "an expired hint is dropped");
     }
 }

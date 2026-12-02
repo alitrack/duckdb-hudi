@@ -46,7 +46,8 @@ typedef struct HudiPlanInfo {
 // `read` reads the file at `uri`: it reports the size and modification time
 // with hudi_read_sink_set_info, which says which bytes to copy and where, and
 // returns HUDI_IO_OK, or HUDI_IO_NOT_FOUND, HUDI_IO_DENIED (an authorization
-// failure) or HUDI_IO_ERROR after hudi_read_sink_set_error. It runs on threads
+// failure), HUDI_IO_CHANGED (the file is not the version hudi_read_sink_hint
+// offered) or HUDI_IO_ERROR after hudi_read_sink_set_error. It runs on threads
 // the engine does not own, concurrently. `release` frees `ctx` once nothing
 // uses it, from any thread.
 typedef struct HudiReadSink HudiReadSink;
@@ -55,6 +56,7 @@ typedef struct HudiReadSink HudiReadSink;
 #define HUDI_IO_NOT_FOUND 1
 #define HUDI_IO_ERROR 2
 #define HUDI_IO_DENIED 3
+#define HUDI_IO_CHANGED 4
 
 typedef struct HudiFileIo {
 	void *ctx;
@@ -69,6 +71,11 @@ typedef struct HudiFileIo {
 int hudi_read_sink_set_info(HudiReadSink *sink, uint64_t size, int64_t last_modified_us, uint64_t *offset,
                             size_t *len, uint8_t **buf);
 void hudi_read_sink_set_version(HudiReadSink *sink, const char *tag, size_t len);
+// Returns 1 and sets the size, modification time and version tag a listing
+// reported for the file, which `read` may open it with instead of asking the
+// store; 0 when there is none. `tag` stays valid until `read` returns.
+int hudi_read_sink_hint(const HudiReadSink *sink, uint64_t *size, int64_t *last_modified_us, const char **tag,
+                        size_t *tag_len);
 void hudi_read_sink_set_error(HudiReadSink *sink, const char *message, size_t len);
 
 const char *hudi_last_error(void);
