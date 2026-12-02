@@ -1,0 +1,48 @@
+# name: test/sql/duckdb_file_system_fallback.test
+# description: a table DuckDB's file system fails to read is read through the kernel's own I/O
+# group: [hudi]
+
+require hudi
+
+# A file:// URI keeps read_hudi from resolving the path through the local file
+# system disabled below.
+require notwindows
+
+# disabled_filesystems cannot be reset.
+require skip_reload
+
+statement ok
+SET hudi_duckdb_file_system_local = true;
+
+# DuckDB raises a PermissionException for a disabled file system, which counts
+# as an authorization failure and sends the open to the kernel's own I/O.
+statement ok
+SET disabled_filesystems = 'LocalFileSystem';
+
+query II
+SELECT count(*), sum("intField") FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/cow_v6_nonpartitioned');
+----
+4	120000
+
+query III
+SELECT duckdb_file_system, opens, hits FROM hudi_table_cache();
+----
+false	1	0
+
+# The kept table goes on reading through the kernel.
+query II
+SELECT count(*), sum("intField") FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/cow_v6_nonpartitioned');
+----
+4	120000
+
+query III
+SELECT duckdb_file_system, opens, hits FROM hudi_table_cache();
+----
+false	1	1
+
+# When the kernel's own I/O fails too, DuckDB's error is reported first and
+# the kernel's after it.
+statement error
+SELECT * FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/no_such_table');
+----
+<REGEX>:.*failed to open Hudi table at .*no_such_table: .*File system LocalFileSystem has been disabled by configuration.*; opening it again with hudi-rs's own I/O also failed: Storage error: Object at location .*no_such_table/\.hoodie/hoodie\.properties not found.*

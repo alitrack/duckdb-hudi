@@ -1,5 +1,7 @@
 #include "hudi_table_cache.hpp"
 
+#include "hudi_file_io.hpp"
+
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -59,8 +61,17 @@ idx_t HudiTableEntry::PlanHits() {
 	return plan_hits;
 }
 
+static shared_ptr<HudiTableHandle> OpenTable(ClientContext &context, const string &uri, const string &hudi_options,
+                                             bool duckdb_file_system) {
+	if (duckdb_file_system) {
+		return HudiOpenWithDuckDBFileSystem(context, uri, hudi_options);
+	}
+	return HudiTableHandle::Open(uri, hudi_options);
+}
+
 shared_ptr<HudiTableEntry> HudiTableCache::Get(ClientContext &context, const string &uri,
                                                const string &hudi_options) {
+	auto duckdb_file_system = HudiUseDuckDBFileSystem(context, uri, hudi_options);
 	Value enabled;
 	auto keep = !context.TryGetCurrentSetting("hudi_table_cache", enabled) || BooleanValue::Get(enabled);
 	// Outside a statement (a relation bound ahead of its execution), nothing
@@ -68,7 +79,7 @@ shared_ptr<HudiTableEntry> HudiTableCache::Get(ClientContext &context, const str
 	auto query =
 	    context.transaction.HasActiveTransaction() ? context.transaction.GetActiveQuery() : MAXIMUM_QUERY_ID;
 	auto cache = context.registered_state->GetOrCreate<HudiTableCache>(HUDI_TABLE_CACHE_STATE);
-	return cache->GetEntry(uri, hudi_options, keep, query);
+	return cache->GetEntry(context, uri, hudi_options, duckdb_file_system, keep, query);
 }
 
 void HudiTableCache::QueryEnd(ClientContext &context) {
@@ -87,10 +98,13 @@ static string KeyUri(const string &uri) {
 	return result;
 }
 
-shared_ptr<HudiTableEntry> HudiTableCache::GetEntry(const string &uri, const string &hudi_options, bool keep,
+shared_ptr<HudiTableEntry> HudiTableCache::GetEntry(ClientContext &context, const string &uri,
+                                                    const string &hudi_options, bool duckdb_file_system, bool keep,
                                                     idx_t query) {
 	auto key_uri = KeyUri(uri);
-	auto key = to_string(key_uri.size()) + ":" + key_uri + hudi_options;
+	// A table routed through DuckDB's file system is kept apart from one read
+	// through hudi-rs's, so switching the setting reopens it.
+	auto key = to_string(key_uri.size()) + ":" + key_uri + (duckdb_file_system ? "D" : "H") + hudi_options;
 	{
 		lock_guard<mutex> guard(lock);
 		if (!keep) {
@@ -107,8 +121,8 @@ shared_ptr<HudiTableEntry> HudiTableCache::GetEntry(const string &uri, const str
 			return pin->second;
 		}
 	}
-	auto entry = keep ? GetKept(key, uri, hudi_options)
-	                  : make_shared_ptr<HudiTableEntry>(HudiTableHandle::Open(uri, hudi_options));
+	auto entry = keep ? GetKept(context, key, uri, hudi_options, duckdb_file_system)
+	                  : make_shared_ptr<HudiTableEntry>(OpenTable(context, uri, hudi_options, duckdb_file_system));
 	if (query != MAXIMUM_QUERY_ID) {
 		lock_guard<mutex> guard(lock);
 		if (query == pinned_query) {
@@ -118,7 +132,8 @@ shared_ptr<HudiTableEntry> HudiTableCache::GetEntry(const string &uri, const str
 	return entry;
 }
 
-shared_ptr<HudiTableEntry> HudiTableCache::GetKept(const string &key, const string &uri, const string &hudi_options) {
+shared_ptr<HudiTableEntry> HudiTableCache::GetKept(ClientContext &context, const string &key, const string &uri,
+                                                   const string &hudi_options, bool duckdb_file_system) {
 	shared_ptr<HudiTableEntry> cached;
 	{
 		lock_guard<mutex> guard(lock);
@@ -141,7 +156,7 @@ shared_ptr<HudiTableEntry> HudiTableCache::GetKept(const string &key, const stri
 
 	shared_ptr<HudiTableEntry> opened;
 	try {
-		opened = make_shared_ptr<HudiTableEntry>(HudiTableHandle::Open(uri, hudi_options));
+		opened = make_shared_ptr<HudiTableEntry>(OpenTable(context, uri, hudi_options, duckdb_file_system));
 	} catch (...) {
 		lock_guard<mutex> guard(lock);
 		auto slot = slots.find(key);
@@ -175,7 +190,8 @@ vector<HudiTableCache::EntryInfo> HudiTableCache::Entries() {
 	{
 		lock_guard<mutex> guard(lock);
 		for (auto &slot : slots) {
-			result.push_back(EntryInfo {slot.second.uri, slot.second.opens, slot.second.hits, 0, 0});
+			result.push_back(EntryInfo {slot.second.uri, slot.second.entry->handle->duckdb_file_system,
+			                            slot.second.opens, slot.second.hits, 0, 0});
 			entries.push_back(slot.second.entry);
 		}
 	}
@@ -183,8 +199,9 @@ vector<HudiTableCache::EntryInfo> HudiTableCache::Entries() {
 		result[i].plans = entries[i]->PlanCount();
 		result[i].plan_hits = entries[i]->PlanHits();
 	}
-	std::sort(result.begin(), result.end(),
-	          [](const EntryInfo &a, const EntryInfo &b) { return a.uri < b.uri; });
+	std::sort(result.begin(), result.end(), [](const EntryInfo &a, const EntryInfo &b) {
+		return a.uri < b.uri || (a.uri == b.uri && a.duckdb_file_system < b.duckdb_file_system);
+	});
 	return result;
 }
 
@@ -201,6 +218,8 @@ static unique_ptr<FunctionData> HudiTableCacheBind(ClientContext &context, Table
                                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
 	names.emplace_back("uri");
 	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("duckdb_file_system");
+	return_types.emplace_back(LogicalType::BOOLEAN);
 	for (auto name : {"opens", "hits", "plans", "plan_hits"}) {
 		names.emplace_back(name);
 		return_types.emplace_back(LogicalType::BIGINT);
@@ -224,10 +243,11 @@ static void HudiTableCacheScan(ClientContext &context, TableFunctionInput &data,
 	while (state.offset < state.entries.size() && count < STANDARD_VECTOR_SIZE) {
 		auto &entry = state.entries[state.offset++];
 		output.data[0].Append(Value(entry.uri));
-		output.data[1].Append(Value::BIGINT(NumericCast<int64_t>(entry.opens)));
-		output.data[2].Append(Value::BIGINT(NumericCast<int64_t>(entry.hits)));
-		output.data[3].Append(Value::BIGINT(NumericCast<int64_t>(entry.plans)));
-		output.data[4].Append(Value::BIGINT(NumericCast<int64_t>(entry.plan_hits)));
+		output.data[1].Append(Value::BOOLEAN(entry.duckdb_file_system));
+		output.data[2].Append(Value::BIGINT(NumericCast<int64_t>(entry.opens)));
+		output.data[3].Append(Value::BIGINT(NumericCast<int64_t>(entry.hits)));
+		output.data[4].Append(Value::BIGINT(NumericCast<int64_t>(entry.plans)));
+		output.data[5].Append(Value::BIGINT(NumericCast<int64_t>(entry.plan_hits)));
 		count++;
 	}
 }

@@ -55,6 +55,7 @@ public:
 
 	struct EntryInfo {
 		string uri;
+		bool duckdb_file_system;
 		idx_t opens;
 		idx_t hits;
 		idx_t plans;
@@ -71,8 +72,10 @@ private:
 		idx_t last_used = 0;
 	};
 
-	shared_ptr<HudiTableEntry> GetEntry(const string &uri, const string &hudi_options, bool keep, idx_t query);
-	shared_ptr<HudiTableEntry> GetKept(const string &key, const string &uri, const string &hudi_options);
+	shared_ptr<HudiTableEntry> GetEntry(ClientContext &context, const string &uri, const string &hudi_options,
+	                                    bool duckdb_file_system, bool keep, idx_t query);
+	shared_ptr<HudiTableEntry> GetKept(ClientContext &context, const string &key, const string &uri,
+	                                   const string &hudi_options, bool duckdb_file_system);
 
 	mutex lock;
 	unordered_map<string, Slot> slots;
