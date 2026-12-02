@@ -162,11 +162,11 @@ static unique_ptr<FunctionData> HudiScanBind(ClientContext &context, TableFuncti
                                              vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<HudiScanBindData>();
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
-		throw BinderException("read_hudi: the table path (uri) is required");
+		throw BinderException("hudi_scan: the table path (uri) is required");
 	}
 	result->uri = StringValue::Get(input.inputs[0]);
 	if (result->uri.empty()) {
-		throw BinderException("read_hudi: the table path (uri) is required");
+		throw BinderException("hudi_scan: the table path (uri) is required");
 	}
 	result->uri = HudiResolveUri(context, result->uri);
 	result->has_as_of = NamedParameter(input, "as_of", result->as_of);
@@ -175,17 +175,17 @@ static unique_ptr<FunctionData> HudiScanBind(ClientContext &context, TableFuncti
 	NamedParameter(input, "hudi_option", result->hudi_options);
 	if (result->has_as_of && (result->has_start || result->has_end)) {
 		throw BinderException(
-		    "read_hudi: `as_of` (time-travel snapshot) and `start`/`end` (incremental) are mutually exclusive");
+		    "hudi_scan: `as_of` (time-travel snapshot) and `start`/`end` (incremental) are mutually exclusive");
 	}
 
 	result->table = HudiTableCache::Get(context, result->uri, result->hudi_options);
 
 	ArrowSchemaWrapper schema;
 	if (hudi_table_schema(result->table->handle->ptr, &schema.arrow_schema) != 0) {
-		ThrowHudiError("read_hudi");
+		ThrowHudiError("hudi_scan");
 	}
 	if (schema.arrow_schema.n_children < 1) {
-		throw InvalidInputException("read_hudi: the table at %s has no columns", result->uri);
+		throw InvalidInputException("hudi_scan: the table at %s has no columns", result->uri);
 	}
 	ArrowTableFunction::PopulateArrowTableSchema(context, result->arrow_table, schema.arrow_schema);
 	result->names = result->arrow_table.GetNames();
@@ -312,7 +312,7 @@ static unique_ptr<GlobalTableFunctionState> HudiScanInitGlobal(ClientContext &co
 		for (auto &entry : *input.filters) {
 			auto column_id = input.column_ids[entry.GetIndex().GetIndex()];
 			if (IsVirtualColumn(column_id) || column_id >= bind.names.size()) {
-				throw InternalException("read_hudi: a filter was pushed on a column the scan does not read");
+				throw InternalException("hudi_scan: a filter was pushed on a column the scan does not read");
 			}
 			result->filters.push_back(HudiScanFilter {entry.Filter(), stream_column(column_id)});
 		}
@@ -537,7 +537,7 @@ static virtual_column_map_t HudiVirtualColumns(ClientContext &context, optional_
 }
 
 TableFunction HudiReadFunction() {
-	TableFunction function("read_hudi", {LogicalType::VARCHAR}, HudiScan, HudiScanBind, HudiScanInitGlobal,
+	TableFunction function("hudi_scan", {LogicalType::VARCHAR}, HudiScan, HudiScanBind, HudiScanInitGlobal,
 	                       HudiScanInitLocal);
 	// Options, unlike keyword parameters, cast their values, so an instant may
 	// be passed unquoted.
