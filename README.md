@@ -124,8 +124,13 @@ read its latest state and are not tied to that snapshot.
 -- One row per kept table, that is per location and `hudi_option`, so two rows
 -- can share a uri: whether DuckDB's file system serves its reads, opens
 -- (including reopens after a change), statements served by the kept table after
--- checking its timeline, kept plans, and reads served by a kept plan.
-SELECT uri, duckdb_file_system, opens, hits, plans, plan_hits FROM hudi_table_cache();
+-- checking its timeline, kept plans, reads served by a kept plan (finished or
+-- still being made, including the one the read's own filter pushdown started),
+-- kept plans still being made, and plans a read made itself, failed ones
+-- included (no plan was kept or started for it, as for EXPLAIN's unfiltered
+-- totals).
+SELECT uri, duckdb_file_system, opens, hits, plans, plan_hits, running_plans, foreground_plans
+FROM hudi_table_cache();
 
 -- Open and plan every statement's reads afresh.
 SET hudi_table_cache = false;
@@ -203,6 +208,37 @@ be dropped unread.
 -- Open each slice only when a thread reaches it.
 SET hudi_slice_readahead = false;
 ```
+
+## Background planning
+
+Filter pushdown, which DuckDB runs on each scan while it optimizes a statement,
+starts the scan's plan in the background, with the table cache on or off, so
+the plans of a statement's scans run side by side. A scan waits for its plan
+when it first needs it: in join ordering when `hudi_row_estimate` is on, else
+at scan init or in EXPLAIN. A scan that pushdown skips (`WITH ORDINALITY`, or
+`filter_pushdown` in `disabled_optimizers`) plans when it first needs the plan.
+At most 8 plans run in the background at once in a process. A later one waits
+for its turn, unless it is needed first: then the scan, or the end of the
+query, makes it in place rather than wait behind other plans.
+
+A plan that fails in the background fails the query that started it with the
+planning error, and is not kept, so a later statement plans afresh. A plan
+nobody reads (a statement that failed before its scan started) still runs to
+the end: DuckDB's end of the query waits for it, after the query commits or
+rolls back, and for a query DuckDB expands into several statements, after the
+last of them.
+
+PREPARE starts no plan: DuckDB binds a prepared `read_hudi` again at every
+EXECUTE and optimizes it only then, so filter pushdown starts the plans in the
+EXECUTE's own query. With the table cache on, an EXECUTE whose filters match a
+kept plan, from an earlier EXECUTE or query, reads that plan instead.
+
+A later optimizer pass (filter statistics, the push into a materialized CTE)
+can add filters to a scan whose plan the first pass already started. The scan
+then reads a second plan for the new filters, which waits for the first one to
+finish, as the plans of one table run one at a time, and the end of the query
+waits for both. The first plan has usually begun listing by then, so it is not
+stopped; with the cache on, it is kept for a later read with the same filters.
 
 ## Supported tables
 
@@ -328,6 +364,17 @@ string form for fixed-width numerics and ISO dates.
 
   ```sh
   scripts/prepared_statement_freshness.sh build/release/duckdb
+  ```
+
+- **Background plan failure** (`scripts/background_plan_failure.sh`): makes a
+  partition unreadable while a statement plans in the background, restores it
+  from the same CLI session, and checks the next statements read the table;
+  then checks that a filtered query and EXECUTE read the plan an identical
+  earlier query kept before the partition directory lost read permission.
+  Skipped as root.
+
+  ```sh
+  scripts/background_plan_failure.sh build/release/duckdb
   ```
 
 - **SQL gate** (`scripts/gate.sh`): drives the loadable extension through a

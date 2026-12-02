@@ -1,0 +1,195 @@
+# name: test/sql/background_plan.test
+# description: read_hudi plans each scan in the background from filter pushdown, the scan waits for that plan, and the end of the query waits for every plan it started
+# group: [hudi]
+
+require hudi
+
+# Filter pushdown starts each scan's plan for its translated filters, so the
+# join's scans each find their plan already started: one plan per scan, made
+# once in the background and then taken up, and none made by the scan itself.
+query II
+SELECT count(*), sum(c."intField") FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') c JOIN read_hudi('test/fixture/cow_v6_complexkeygen_hivestyle') h USING (id) WHERE c."byteField" = 10 AND h."intField" > 0;
+----
+2	50000
+
+query IIIIIII
+SELECT regexp_extract(uri, '[a-z0-9_]+$'), opens, hits, plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() ORDER BY uri;
+----
+cow_v6_complexkeygen_hivestyle	1	0	1	1	0	0
+cow_v6_simplekeygen_nonhivestyle	1	0	1	1	0	0
+
+# A scan without filters gets its unfiltered plan started by pushdown too.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_nonpartitioned');
+----
+4
+
+query IIII
+SELECT opens, plans, plan_hits, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_nonpartitioned');
+----
+1	1	1	0
+
+# A filter that only a later pushdown pass adds (the one into a materialized
+# CTE) gets its own plan; the plan of the earlier filters is not used for it.
+query II
+WITH t AS MATERIALIZED (SELECT * FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 0)
+SELECT (SELECT list(id ORDER BY id) FROM t WHERE "byteField" = 30), (SELECT list(id ORDER BY id) FROM t WHERE "byteField" = 30);
+----
+[4]	[4]
+
+# The `byteField = 10` plan from the join, then the CTE's first-pass plan,
+# which nobody takes and the end of the query finishes, and the one it reads,
+# which was started before it was needed.
+query IIII
+SELECT plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+----
+3	2	0	0
+
+query II
+EXPLAIN (FORMAT json) WITH t AS MATERIALIZED (SELECT * FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') WHERE "intField" > 0)
+SELECT (SELECT list(id ORDER BY id) FROM t WHERE "byteField" = 30), (SELECT list(id ORDER BY id) FROM t WHERE "byteField" = 30);
+----
+physical_plan	<REGEX>:(?s).*"Hudi Filters": "intField > 0 AND byteField = 30".*"File Slices": "1 / 3".*
+
+# EXPLAIN reads the kept plan, and plans the unfiltered read for its totals
+# itself, as no pushdown started that one.
+query IIII
+SELECT plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_simplekeygen_nonhivestyle');
+----
+4	3	0	1
+
+# A plan that fails in the background fails the query that started it with
+# the planning error, without planning again, and the failed plan is not kept,
+# so the next statement starts its own.
+statement error
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_nonpartitioned', as_of => 'not-a-timestamp');
+----
+Invalid Input Error: read_hudi: failed to plan Hudi read: Unable to parse timestamp: not-a-timestamp
+
+query III
+SELECT plans, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_nonpartitioned');
+----
+1	0	0
+
+statement error
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_nonpartitioned', as_of => 'not-a-timestamp');
+----
+Invalid Input Error: read_hudi: failed to plan Hudi read: Unable to parse timestamp: not-a-timestamp
+
+query III
+SELECT plans, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'cow_v6_nonpartitioned');
+----
+1	0	0
+
+# DESCRIBE only binds, so it opens the table and starts no plan.
+query I
+SELECT count(*) FROM (DESCRIBE SELECT * FROM read_hudi('test/fixture/mor_v6_simplekeygen_nonhivestyle'));
+----
+21
+
+query III
+SELECT opens, plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
+----
+1	0	0
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/mor_v6_simplekeygen_nonhivestyle');
+----
+4
+
+query II
+SELECT plans, plan_hits FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
+----
+1	1
+
+# CREATE VIEW only binds as well, so a filtered view starts no plan.
+statement ok
+CREATE VIEW amazon AS SELECT * FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') WHERE merchant_name = 'Amazon';
+
+query IIII
+SELECT opens, plans, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'v9_txns_simple_meta');
+----
+1	0	0	0
+
+# Two scans of one table under different filters in one statement: each
+# starts and takes its own plan.
+query II
+SELECT (SELECT count(*) FROM amazon), (SELECT count(*) FROM read_hudi('test/fixture/mor_v9_mdt_simple/v9_txns_simple_meta') WHERE merchant_name >= 'B');
+----
+1	9
+
+query IIIIII
+SELECT opens, hits, plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'v9_txns_simple_meta');
+----
+1	1	2	2	0	0
+
+# read_hudi opts out of the statement cache, so PREPARE binds the statement
+# and drops the bound plan without optimizing it: no pushdown runs, so no plan
+# is started.
+statement ok
+PREPARE filtered AS SELECT count(*) FROM read_hudi('test/fixture/mor_v6_simplekeygen_nonhivestyle') WHERE "byteField" = 10;
+
+query IIII
+SELECT plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
+----
+1	1	0	0
+
+# EXECUTE binds and optimizes the statement again, so its pushdown starts the
+# filtered plan in the background and its scan takes it.
+query I
+EXECUTE filtered;
+----
+2
+
+query IIII
+SELECT plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
+----
+2	2	0	0
+
+# A second EXECUTE, and a query with the same filters, read the kept plan.
+query I
+EXECUTE filtered;
+----
+2
+
+query I
+SELECT count(*) FROM read_hudi('test/fixture/mor_v6_simplekeygen_nonhivestyle') WHERE "byteField" = 10;
+----
+2
+
+query IIII
+SELECT plans, plan_hits, running_plans, foreground_plans FROM hudi_table_cache() WHERE ends_with(uri, 'mor_v6_simplekeygen_nonhivestyle');
+----
+2	4	0	0
+
+# Without the cache, each read plans in the background over a table opened for
+# it alone, and keeps nothing for hudi_table_cache() to show, so these only
+# check that the uncached reads, failures, DESCRIBE, PREPARE and EXECUTE work.
+statement ok
+SET hudi_table_cache = false;
+
+query II
+SELECT count(*), sum(c."intField") FROM read_hudi('test/fixture/cow_v6_simplekeygen_nonhivestyle') c JOIN read_hudi('test/fixture/cow_v6_complexkeygen_hivestyle') h USING (id) WHERE c."byteField" = 10;
+----
+2	50000
+
+statement error
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_nonpartitioned', as_of => 'not-a-timestamp');
+----
+Invalid Input Error: read_hudi: failed to plan Hudi read: Unable to parse timestamp: not-a-timestamp
+
+statement ok
+DESCRIBE SELECT * FROM read_hudi('test/fixture/cow_v6_nonpartitioned');
+
+statement ok
+PREPARE filtered_uncached AS SELECT count(*) FROM read_hudi('test/fixture/mor_v6_simplekeygen_nonhivestyle') WHERE "byteField" = 10;
+
+query I
+EXECUTE filtered_uncached;
+----
+2
+
+query I
+SELECT count(*) FROM hudi_table_cache();
+----
+0

@@ -70,19 +70,56 @@ static string PlanKey(const HudiScanBindData &bind, const vector<HudiFilterSpec>
 	return key;
 }
 
+// Calls hudi_plan_create or hudi_plan_create_start for the read of `bind`
+// with `filters`.
+template <class OUT>
+static int PlanRead(int (*plan)(const HudiTable *, const HudiReadArgs *, const HudiFilter *, size_t, OUT **),
+                    const HudiScanBindData &bind, const vector<HudiFilterSpec> &filters, OUT **out) {
+	HudiReadArgs args {};
+	args.as_of = bind.has_as_of ? bind.as_of.c_str() : nullptr;
+	args.start = bind.has_start ? bind.start.c_str() : nullptr;
+	args.end = bind.has_end ? bind.end.c_str() : nullptr;
+	vector<vector<const char *>> value_pointers;
+	auto ffi_filters = ToFfiFilters(filters, value_pointers);
+	return plan(bind.table->handle->ptr, &args, ffi_filters.data(), ffi_filters.size(), out);
+}
+
 static shared_ptr<HudiPlanHandle> CreatePlan(const HudiScanBindData &bind, const vector<HudiFilterSpec> &filters) {
-	return bind.table->GetPlan(PlanKey(bind, filters), [&]() {
-		HudiReadArgs args {};
-		args.as_of = bind.has_as_of ? bind.as_of.c_str() : nullptr;
-		args.start = bind.has_start ? bind.start.c_str() : nullptr;
-		args.end = bind.has_end ? bind.end.c_str() : nullptr;
-		vector<vector<const char *>> value_pointers;
-		auto ffi_filters = ToFfiFilters(filters, value_pointers);
+	return bind.table->GetPlan(PlanKey(bind, filters), bind.plan_query, [&]() {
 		HudiPlan *plan = nullptr;
-		if (hudi_plan_create(bind.table->handle->ptr, &args, ffi_filters.data(), ffi_filters.size(), &plan) != 0) {
+		if (PlanRead(hudi_plan_create, bind, filters, &plan) != 0) {
 			ThrowHudiError("read_hudi");
 		}
 		return make_shared_ptr<HudiPlanHandle>(plan);
+	});
+}
+
+void HudiScanBindData::StartPlan(ClientContext &context) {
+	lock_guard<mutex> guard(lock);
+	plan_query = HudiTableCache::ActiveQuery(context);
+	if (plan && planned_filters == filters) {
+		return;
+	}
+	HudiTableCache::StartPlan(context, table, PlanKey(*this, filters), [&]() {
+		HudiPendingPlan *pending = nullptr;
+		if (PlanRead(hudi_plan_create_start, *this, filters, &pending) != 0) {
+			// Planning in the foreground then reports the error where it would have.
+			return HudiPlanFuture();
+		}
+		shared_ptr<HudiPendingPlanHandle> handle;
+		try {
+			handle = make_shared_ptr<HudiPendingPlanHandle>(pending);
+		} catch (...) {
+			hudi_pending_plan_free(pending);
+			throw;
+		}
+		return std::async(std::launch::deferred, [handle]() {
+			HudiPlan *plan = nullptr;
+			if (hudi_pending_plan_take(handle->Release(), &plan) != 0) {
+				ThrowHudiError("read_hudi");
+			}
+			return make_shared_ptr<HudiPlanHandle>(plan);
+		}).share();
 	});
 }
 
