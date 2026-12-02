@@ -145,7 +145,7 @@ pub unsafe extern "C" fn hudi_table_open(
             kernel::read_schema(&opened.table).map_err(|e| format!("{e} (table {uri})"))?;
         *out = Box::into_raw(Box::new(HudiTable {
             uri,
-            opened,
+            opened: Arc::new(opened),
             schema,
             marker: OnceLock::new(),
         }));
@@ -895,7 +895,7 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(30);
 
     fn plan_for(uri: &str) -> Box<HudiPlan> {
-        let opened = kernel::open_table(uri, None).expect("open");
+        let opened = kernel::open_table(uri, None, None).expect("open");
         let schema = kernel::read_schema(&opened.table).expect("schema");
         let plan = kernel::plan_scan(&opened, &HudiQueryArgs::default(), Vec::new()).expect("plan");
         Box::new(HudiPlan {
@@ -1345,7 +1345,7 @@ mod plan_tests {
 
     /// Each planned slice's partition, file id and base file path.
     fn slices(plan: *const HudiPlan) -> Vec<(String, String, Option<String>)> {
-        unsafe { &(*plan).plan.slices }
+        unsafe { &(&*plan).plan.slices }
             .iter()
             .map(|slice| {
                 (

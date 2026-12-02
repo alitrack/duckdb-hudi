@@ -1216,7 +1216,9 @@ pub(crate) mod tests {
         let options = slice_read_options(&plan, &columns, 1024).expect("options");
         let mut keys = Vec::new();
         for slice in &plan.slices {
-            let mut stream = open_slice_stream(&plan, slice, &options).expect("stream");
+            let mut stream = runtime()
+                .block_on(open_slice_stream(&plan, slice, &options))
+                .expect("stream");
             while let Some(batch) = runtime().block_on(stream.next()) {
                 let batch = batch.expect("batch");
                 let column = arrow_cast::cast(batch.column(0), &DataType::Utf8).unwrap();
