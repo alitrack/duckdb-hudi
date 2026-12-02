@@ -38,6 +38,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("hudi_duckdb_file_system_local",
 	                          "Testing only: also read local Hudi tables through DuckDB's file system",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption("hudi_slice_readahead",
+	                          "Have each read_hudi scan thread open its next file slice in the background "
+	                          "while it reads the current one",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 }
 
 void HudiExtension::Load(ExtensionLoader &loader) {

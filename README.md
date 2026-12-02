@@ -186,6 +186,24 @@ tables and the metadata functions below always use the kernel's I/O.
 SET hudi_duckdb_file_system = false;
 ```
 
+## Slice read-ahead
+
+Each scan thread opens its next file slice in the background while it reads
+the current one, as long as at least twice as many slices are unclaimed as
+the scan has threads; the last slices go to whichever thread is free first.
+A background open runs on a thread of its own, outside DuckDB's `threads`,
+and each scan thread can hold one extra opened slice (its stream and first
+batch, plus the log records a Merge-on-Read slice buffers to merge), which is
+not counted against `memory_limit`. `EXPLAIN ANALYZE` reports the slices
+claimed as `Slices Read` and those opened in the background as
+`Slices Opened Ahead`; when a `LIMIT` ends the scan, a slice opened ahead may
+be dropped unread.
+
+```sql
+-- Open each slice only when a thread reaches it.
+SET hudi_slice_readahead = false;
+```
+
 ## Supported tables
 
 Verified end-to-end on DuckDB 2.0.0 (unsigned, `LOAD`) against the hudi-rs
