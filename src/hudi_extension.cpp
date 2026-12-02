@@ -23,9 +23,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption("hudi_row_estimate",
 	                          "Report the kernel's row count of the planned file slices as the estimated "
-	                          "cardinality of a read_hudi scan (the count is size-based unless the metadata "
-	                          "table records it)",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	                          "cardinality of a read_hudi scan (an estimate extrapolated from file sizes, "
+	                          "not an upper bound)",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("hudi_table_cache",
 	                          "Keep the Hudi tables read_hudi opens, and their read plans, for the session, "
 	                          "reopening a table when its timeline changes",
