@@ -46,6 +46,12 @@ vector<ScalarFunction> HudiScalarFunctions() {
 	                    HudiDescribeFunction<0>);
 	result.emplace_back("hudi_files", vector<LogicalType> {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                    HudiDescribeFunction<1>);
+	// The result is the table's state when the query runs, so a prepared
+	// statement binds the call again at each execution instead of keeping a
+	// constant folded at PREPARE.
+	for (auto &function : result) {
+		function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
+	}
 	return result;
 }
 
@@ -72,6 +78,12 @@ struct HudiMetadataBindData : public TableFunctionData {
 			ThrowHudiError(function_name);
 		}
 		return stream;
+	}
+
+	// The rows are as of the bind, so a prepared statement binds again at
+	// every execution.
+	bool SupportStatementCache() const override {
+		return false;
 	}
 
 	unique_ptr<ArrowArrayStreamWrapper> TakeStream() {
