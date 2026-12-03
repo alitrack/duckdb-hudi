@@ -16,6 +16,7 @@ use hudi::expr::filter::Filter;
 use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::metadata::HUDI_METADATA_DIR;
+use hudi::object_store::path::Path as ObjectPath;
 use hudi::object_store::{self, ObjectStore, ObjectStoreScheme};
 use hudi::storage::util::join_url_segments;
 use hudi::storage::Storage;
@@ -147,6 +148,8 @@ pub struct OpenedTable {
     /// The store the table was opened with, or `None` when hudi-rs built its
     /// own.
     store: Option<Arc<dyn ObjectStore>>,
+    /// The store reading through the engine's file I/O, when the table does.
+    engine_store: Option<Arc<DuckDbObjectStore>>,
     // The kernel's file-system view keeps the file groups each plan listed and
     // pruned, so plans of one table must not interleave.
     plan_lock: Mutex<()>,
@@ -175,20 +178,23 @@ pub fn open_table(
         }
         runtime().block_on(builder.build())
     };
-    let store = io
+    let engine_store = io
         .map(|io| engine_object_store(uri, &open_opts, io))
         .transpose()?;
-    let engine_io = store.is_some();
+    let engine_io = engine_store.is_some();
     // A URI or options no store can be built from are left to hudi-rs, which
     // reports the same error.
     let own_store = || remote_object_store(uri, &open_opts).ok().flatten();
-    let store = store.or_else(own_store);
+    let store = engine_store
+        .clone()
+        .map(|store| store as Arc<dyn ObjectStore>)
+        .or_else(own_store);
     let failed = |e| format!("failed to open Hudi table at {uri}: {e}");
-    let (table, engine_io, store) = match open(store.clone()) {
+    let (table, engine_store, store) = match open(store.clone()) {
         Err(e) if engine_io && is_engine_access_denied(&e) => {
             let own = own_store();
             match open(own.clone()) {
-                Ok(table) => (table, false, own),
+                Ok(table) => (table, None, own),
                 Err(fallback) => {
                     return Err(format!(
                         "{}; opening it again with hudi-rs's own I/O also failed: {fallback}",
@@ -197,12 +203,13 @@ pub fn open_table(
                 }
             }
         }
-        opened => (opened.map_err(failed)?, engine_io, store),
+        opened => (opened.map_err(failed)?, engine_store, store),
     };
     Ok(OpenedTable {
         table,
         hudi_options: args.hudi_options,
-        engine_io,
+        engine_io: engine_store.is_some(),
+        engine_store,
         store,
         plan_lock: Mutex::new(()),
     })
@@ -214,7 +221,7 @@ fn engine_object_store(
     uri: &str,
     open_opts: &[(String, String)],
     io: FileIo,
-) -> Result<Arc<dyn ObjectStore>, String> {
+) -> Result<Arc<DuckDbObjectStore>, String> {
     let url = table_url(uri)?;
     let root = store_root(&url)?;
     let options = fallback_storage_options(open_opts, std::env::vars());
@@ -555,6 +562,29 @@ impl ScanPlan {
     }
 }
 
+/// The object path and size of every base file of `slices` the plan found a
+/// size for, keyed the way the table's storage reads them. A log file's size
+/// is left to the engine, since the log reader stops at the size it is given.
+fn planned_base_file_sizes(table: &Table, slices: &[FileSlice]) -> Vec<(ObjectPath, u64)> {
+    let base_url = table.base_url();
+    let path_of = |relative: &str| {
+        let url = join_url_segments(&base_url, &[relative]).ok()?;
+        ObjectPath::from_url_path(url.path()).ok()
+    };
+    let mut files = Vec::new();
+    for slice in slices {
+        if let Some(base) = &slice.base_file {
+            let size = base.file_metadata.as_ref().map_or(0, |m| m.size);
+            if let (Some(relative), true) =
+                (slice.base_file_relative_path().ok().flatten(), size > 0)
+            {
+                files.extend(path_of(&relative).map(|path| (path, size)));
+            }
+        }
+    }
+    files
+}
+
 /// Resolve the slices and reader of the read that `args` and `filters` describe.
 pub fn plan_scan(
     opened: &OpenedTable,
@@ -582,6 +612,9 @@ pub fn plan_scan(
             .get_file_slices(&options)
             .await
             .map_err(|e| format!("failed to plan Hudi read: {e}"))?;
+        if let Some(store) = &opened.engine_store {
+            store.offer_sizes(planned_base_file_sizes(table, &slices));
+        }
         // The reader resolves the snapshot or incremental bounds from `options`
         // and applies the commit-time filter of an incremental read per batch.
         let reader = table
@@ -1349,6 +1382,45 @@ pub(crate) mod tests {
             1,
             "dropping the table releases the I/O"
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "a local table routed through the engine maps to POSIX paths only; the routed remote schemes are unaffected"
+    )]
+    fn a_plan_offers_its_base_files_at_the_paths_and_sizes_the_store_reads() {
+        use crate::duckdb_io::tests::{mock_file_io, MockIo};
+
+        let mut offered = Vec::new();
+        for name in [
+            "mor_v9_mdt_simple/v9_txns_simple_meta",
+            "mor_v6_simplekeygen_nonhivestyle",
+        ] {
+            let (io, mock) = mock_file_io(MockIo::default());
+            let io = unsafe { FileIo::take(&io) }.unwrap();
+            let opened = open_table(&fixture(name), None, Some(io)).expect("open with engine I/O");
+            let plan = plan_scan(&opened, &HudiQueryArgs::default(), Vec::new()).expect("plan");
+            let planned = planned_base_file_sizes(&opened.table, &plan.slices);
+            planned_rows(&opened);
+
+            let uris = unsafe { &*mock }.uris.lock().unwrap().clone();
+            for (location, size) in planned {
+                let uri = format!("/{location}");
+                assert!(uris.contains(&uri), "{uri} not among {uris:?}");
+                assert_eq!(std::fs::metadata(&uri).unwrap().len(), size, "{uri}");
+                offered.push(uri);
+            }
+        }
+        // Base files found through the metadata table and through a listing,
+        // and no log file.
+        assert!(offered
+            .iter()
+            .any(|u| u.contains("v9_txns_simple_meta") && u.ends_with(".parquet")));
+        assert!(offered
+            .iter()
+            .any(|u| u.contains("mor_v6") && u.ends_with(".parquet")));
+        assert!(offered.iter().all(|u| !u.contains(".log.")), "{offered:?}");
     }
 
     /// A table the engine is not authorized to read is opened again with
