@@ -301,16 +301,13 @@ void HudiPushdownComplexFilter(ClientContext &context, LogicalGet &get, Function
 	for (auto &filter : filters) {
 		translator.Translate(*filter, translated);
 	}
-	if (!get.table_filters.HasFilters()) {
-		bind.filters = std::move(translated);
-	} else {
-		// A later optimizer pass hands down only the filters that did not become
-		// table filters; the earlier translations still hold, since the scan keeps
-		// applying those table filters and DuckDB's plan keeps the rest.
-		for (auto &spec : translated) {
-			if (std::find(bind.filters.begin(), bind.filters.end(), spec) == bind.filters.end()) {
-				bind.filters.push_back(std::move(spec));
-			}
+	// A later optimizer pass hands down only the filters that did not become
+	// table filters, and DuckDB may since have dropped a table filter the
+	// scan's column bounds show always holds, so the earlier translations are
+	// kept: the plan only narrows, and its rows stay within the bounds given.
+	for (auto &spec : translated) {
+		if (std::find(bind.filters.begin(), bind.filters.end(), spec) == bind.filters.end()) {
+			bind.filters.push_back(std::move(spec));
 		}
 	}
 	// Filter pushdown reaches each scan, also one without filters, before the
