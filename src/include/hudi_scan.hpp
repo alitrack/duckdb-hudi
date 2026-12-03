@@ -2,6 +2,8 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "hudi_ffi.hpp"
 #include "hudi_table_cache.hpp"
@@ -37,8 +39,9 @@ struct HudiScanBindData : public TableFunctionData {
 	vector<string> names;
 	vector<LogicalType> types;
 
-	// The predicates pushdown_complex_filter translated; DuckDB evaluates every
-	// one of them too, in its plan or as a table filter of the scan.
+	// The predicates pushdown_complex_filter translated. The plan prunes with
+	// them and masks its rows with them; DuckDB also evaluates each one, unless
+	// the scan's column bounds show it always holds.
 	vector<HudiFilterSpec> filters;
 	// The query whose filter pushdown last ran on this scan.
 	idx_t plan_query = MAXIMUM_QUERY_ID;
@@ -49,8 +52,17 @@ struct HudiScanBindData : public TableFunctionData {
 	// Returns the plan for the current filters, planning on first use and
 	// again when the filters changed since the last plan.
 	shared_ptr<HudiPlanHandle> EnsurePlan();
+	// EnsurePlan for a plan whose column bounds DuckDB is given. Every later
+	// plan must keep its filters, or its rows could fall outside the bounds.
+	shared_ptr<HudiPlanHandle> EnsureBoundedPlan();
 	// The slice and partition counts of the unfiltered read, for EXPLAIN.
 	HudiPlanInfo Totals();
+
+	// A copy the optimizer makes of the scan reads the same table entry with
+	// the same filters, so it plans the same files and keeps to the column
+	// bounds this scan gave.
+	void Serialize(Serializer &serializer);
+	static unique_ptr<HudiScanBindData> Deserialize(Deserializer &deserializer);
 
 	// The table and plan are as of the bind, so a prepared statement binds
 	// again at every execution.
@@ -62,6 +74,7 @@ private:
 	mutex lock;
 	shared_ptr<HudiPlanHandle> plan;
 	vector<HudiFilterSpec> planned_filters;
+	vector<HudiFilterSpec> bounded_filters;
 	bool has_totals = false;
 	HudiPlanInfo totals {};
 };
