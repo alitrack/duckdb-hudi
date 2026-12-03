@@ -40,7 +40,12 @@ struct HudiScanBindData : public TableFunctionData {
 	// The predicates pushdown_complex_filter translated; DuckDB evaluates every
 	// one of them too, in its plan or as a table filter of the scan.
 	vector<HudiFilterSpec> filters;
+	// The query whose filter pushdown last ran on this scan.
+	idx_t plan_query = MAXIMUM_QUERY_ID;
 
+	// Starts planning the current filters in the background, for EnsurePlan to
+	// take up later in the same statement (see HudiTableCache::StartPlan).
+	void StartPlan(ClientContext &context);
 	// Returns the plan for the current filters, planning on first use and
 	// again when the filters changed since the last plan.
 	shared_ptr<HudiPlanHandle> EnsurePlan();
