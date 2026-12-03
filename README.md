@@ -369,8 +369,8 @@ the feature for very large MOR merges that would otherwise spill.
 
 ### Windows
 
-Builds on Windows (MSVC + Ninja, `x86_64-pc-windows-msvc` Rust target). Two
-caveats, both kernel-side and tracked at
+Builds on Windows (MSVC + Ninja, `x86_64-pc-windows-msvc` Rust target). One
+caveat, kernel-side and tracked at
 [apache/hudi-rs#825](https://github.com/apache/hudi-rs/issues/825):
 
 - **Local tables must be addressed as `file://` URIs.** The kernel's storage
@@ -379,13 +379,6 @@ caveats, both kernel-side and tracked at
   ```sql
   SELECT * FROM hudi_scan('file:///D:/data/orders_hudi/');
   ```
-
-- **Two-level hive-style partitioned tables currently return no rows on
-  Windows** (partition discovery fails; the same table reads correctly on
-  Linux/macOS). Single-level and non-partitioned tables, including filter
-  pushdown, work. Related: upstream
-  [apache/hudi-rs#445](https://github.com/apache/hudi-rs/issues/445) (Windows
-  path separator handling).
 
 ## Design & status
 

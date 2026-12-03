@@ -1,10 +1,6 @@
 # Windows smoke test for the built hudi extension.
 #
-# Deliberately narrower than scripts/gate.sh: on Windows the hudi-rs kernel's
-# local object_store does not walk two-level hive-style partition directories
-# (tracked upstream in apache/hudi-rs), so the hive fixture is
-# asserted to return 0 rows (documented known limitation) rather than data.
-# Everything that works on Windows is asserted positively; bare local paths
+# Deliberately narrower than scripts/gate.sh. Bare local paths
 # must be passed as file:// URIs because the kernel's URL parser rejects
 # Windows drive paths without a scheme.
 $ErrorActionPreference = 'Stop'
@@ -75,10 +71,8 @@ if ($info -match 'commits=12') {
 }
 Check 'hudi_commits rows' (Sql "SELECT count(*) FROM hudi_commits('$mdt')") '12'
 
-Write-Output '== known limitation: hive two-level partitions =='
-# Until the upstream Windows path handling (cf. apache/hudi-rs#445) is fixed,
-# expect 0 rows on Windows (4 on linux/osx).
-Check 'hive rows (documented limitation)' (Sql "SELECT count(*) FROM read_hudi('$hive')") '0'
+Write-Output '== hive two-level partitions =='
+Check 'hive rows' (Sql "SELECT count(*) FROM read_hudi('$hive')") '4'
 
 Write-Output ("== win smoke: {0} passed, {1} failed ==" -f $pass, $fail)
 if ($fail -gt 0) { exit 1 }

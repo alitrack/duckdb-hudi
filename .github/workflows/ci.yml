@@ -73,17 +73,10 @@ jobs:
       - name: Rust unit tests
         run: cd rust && cargo test
 
-  # Windows (MSVC): build + smoke only.
-  #
-  # The full sqllogictest suite is NOT run on Windows yet: two-level
-  # hive-style partitioned tables (cow_v6_complexkeygen_hivestyle) are
-  # discovered as 0 partitions by the hudi-rs kernel's local object_store on
-  # Windows (the same fixture reads 4 rows on Linux/macOS). This is the local
-  # path-reading manifestation of the upstream Windows path handling tracked
-  # at apache/hudi-rs#445. Until a kernel fix lands, the Windows job verifies
-  # that the artifact builds with MSVC, loads, and reads + prunes correctly on
-  # the non-partitioned and single-level non-hive fixtures. The full
-  # hive-partition pushdown matrix stays on linux/osx.
+  # Windows (MSVC): build + smoke only. The job verifies that the artifact
+  # builds with MSVC, loads, and reads + prunes the non-partitioned,
+  # single-level and two-level hive fixtures. The full sqllogictest suite and
+  # the hive-partition pushdown matrix stay on linux/osx.
   build-windows:
     runs-on: windows-latest
     steps:
