@@ -591,51 +591,6 @@ pub unsafe extern "C" fn hudi_plan_info(plan: *const HudiPlan, out: *mut HudiPla
     })
 }
 
-/// A column's values across every row a plan can return.
-#[repr(C)]
-pub struct HudiColumnRange {
-    pub min: i64,
-    pub max: i64,
-    /// Nulls among the rows, or -1 when unknown.
-    pub null_count: i64,
-}
-
-/// Bounds the values of `column` when the plan can show them exactly (see
-/// [`kernel::ScanPlan::column_range`]): `*found` is 1 and `out` is set, else
-/// `*found` is 0. Not being able to bound a column is not an error.
-#[no_mangle]
-pub unsafe extern "C" fn hudi_plan_column_range(
-    plan: *const HudiPlan,
-    column: *const c_char,
-    out: *mut HudiColumnRange,
-    found: *mut i32,
-) -> i32 {
-    guarded(|| {
-        let plan = plan
-            .as_ref()
-            .ok_or("hudi_plan_column_range: plan is null")?;
-        let column = required_str(column, "column")?;
-        let out = out.as_mut().ok_or("hudi_plan_column_range: out is null")?;
-        let found = found
-            .as_mut()
-            .ok_or("hudi_plan_column_range: found is null")?;
-        *found = 0;
-        let Ok(field) = plan.schema.field_with_name(column) else {
-            return Ok(());
-        };
-        if let Some(range) = plan.plan.column_range(column, field.data_type()) {
-            out.min = range.min;
-            out.max = range.max;
-            out.null_count = range
-                .null_count
-                .and_then(|n| i64::try_from(n).ok())
-                .unwrap_or(-1);
-            *found = 1;
-        }
-        Ok(())
-    })
-}
-
 #[derive(Debug)]
 struct ReadError(String);
 

@@ -24,11 +24,6 @@ use hudi::table::builder::TableBuilder;
 use hudi::table::{QueryType, ReadOptions, Table};
 use hudi::timeline::instant::{Instant, State};
 use hudi::timeline::DEFAULT_LOADING_ACTIONS;
-#[allow(deprecated)]
-use parquet::arrow::async_reader::{AsyncFileReader, ParquetObjectReader};
-use parquet::basic::{ConvertedType, LogicalType, Type as PhysicalType};
-use parquet::file::metadata::ParquetMetaData;
-use parquet::file::statistics::Statistics;
 use url::Url;
 
 use crate::duckdb_io::{is_engine_access_denied, store_root, DuckDbObjectStore, FileIo};
@@ -155,9 +150,6 @@ pub struct OpenedTable {
     store: Option<Arc<dyn ObjectStore>>,
     /// The store reading through the engine's file I/O, when the table does.
     engine_store: Option<Arc<DuckDbObjectStore>>,
-    /// The store a plan reads a base file's footer through: the one the table
-    /// was opened with, else the one hudi-rs built from the table's options.
-    footer_store: Option<Arc<dyn ObjectStore>>,
     // The kernel's file-system view keeps the file groups each plan listed and
     // pruned, so plans of one table must not interleave.
     plan_lock: Mutex<()>,
@@ -213,16 +205,12 @@ pub fn open_table(
         }
         opened => (opened.map_err(failed)?, engine_store, store),
     };
-    let footer_store = store
-        .clone()
-        .or_else(|| own_object_store(&table, &open_opts));
     Ok(OpenedTable {
         table,
         hudi_options: args.hudi_options,
         engine_io: engine_store.is_some(),
         engine_store,
         store,
-        footer_store,
         plan_lock: Mutex::new(()),
     })
 }
@@ -323,14 +311,6 @@ fn insert_bounded(
         stores.clear();
     }
     stores.entry(key).or_insert(store).clone()
-}
-
-/// The store hudi-rs would build for `table` from the same options, or `None`
-/// where it cannot be built here.
-fn own_object_store(table: &Table, open_opts: &[(String, String)]) -> Option<Arc<dyn ObjectStore>> {
-    let options = fallback_storage_options(open_opts, std::env::vars());
-    let (store, _) = object_store::parse_url_opts(&table.base_url(), options).ok()?;
-    Some(Arc::from(store))
 }
 
 /// The storage options hudi-rs's table builder resolves: every option that is
@@ -542,25 +522,6 @@ pub struct ScanPlan {
     /// The filters the slices were pruned with; every slice stream masks its
     /// rows with them too.
     pub filters: Vec<FilterSpec>,
-    single_base_file: Option<SingleBaseFile>,
-}
-
-/// The one file of a plan that keeps a single slice made of a parquet base
-/// file alone: every row the plan returns is then a row of that file.
-struct SingleBaseFile {
-    store: Arc<dyn ObjectStore>,
-    path: ObjectPath,
-    size: u64,
-    footer: OnceLock<Option<Arc<ParquetMetaData>>>,
-}
-
-/// The values of one column across every row a plan can return.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ColumnRange {
-    pub min: i64,
-    pub max: i64,
-    /// `None` when a row group does not report its null count.
-    pub null_count: Option<u64>,
 }
 
 impl ScanPlan {
@@ -599,144 +560,6 @@ impl ScanPlan {
         }
         Some(total)
     }
-
-    /// The range of `column`, declared as `declared`, when the plan reads one
-    /// parquet base file whose footer bounds every row group's values of it.
-    /// Only integer and date columns stored exactly as declared qualify, since
-    /// their footer bounds are exact. `None` whenever that cannot be shown,
-    /// including when the footer cannot be read.
-    pub fn column_range(&self, column: &str, declared: &DataType) -> Option<ColumnRange> {
-        let file = self.single_base_file.as_ref()?;
-        let footer = file
-            .footer
-            .get_or_init(|| {
-                // The reader hudi-rs reads base files with.
-                #[allow(deprecated)]
-                let mut reader =
-                    ParquetObjectReader::new(Arc::clone(&file.store), file.path.clone())
-                        .with_file_size(file.size)
-                        .with_footer_size_hint(FOOTER_READ_SIZE);
-                runtime().block_on(reader.get_metadata(None)).ok()
-            })
-            .as_ref()?;
-        footer_column_range(footer, column, declared)
-    }
-}
-
-/// How many trailing bytes a footer read fetches at first, enough for the
-/// footer of a file with a few hundred columns in one request.
-const FOOTER_READ_SIZE: usize = 64 * 1024;
-
-/// Whether a parquet leaf column stores `declared` values exactly, in an
-/// encoding whose footer min/max are exact signed bounds.
-fn stores_exactly(
-    physical: PhysicalType,
-    logical: Option<&LogicalType>,
-    converted: ConvertedType,
-    declared: &DataType,
-) -> bool {
-    let integer = |bits: i8| match logical {
-        None => {
-            matches!(converted, ConvertedType::NONE)
-                || (bits == 32 && converted == ConvertedType::INT_32)
-                || (bits == 64 && converted == ConvertedType::INT_64)
-        }
-        Some(LogicalType::Integer(int)) => int.bit_width == bits && int.is_signed,
-        Some(_) => false,
-    };
-    match (declared, physical) {
-        (DataType::Int32, PhysicalType::INT32) => integer(32),
-        (DataType::Int64, PhysicalType::INT64) => integer(64),
-        (DataType::Date32, PhysicalType::INT32) => match logical {
-            None => converted == ConvertedType::DATE,
-            Some(logical) => matches!(logical, LogicalType::Date),
-        },
-        _ => false,
-    }
-}
-
-/// The range [`ScanPlan::column_range`] describes, from one file's footer.
-fn footer_column_range(
-    footer: &ParquetMetaData,
-    column: &str,
-    declared: &DataType,
-) -> Option<ColumnRange> {
-    let file_metadata = footer.file_metadata();
-    let schema = file_metadata.schema_descr();
-    let index = (0..schema.num_columns()).find(|&i| {
-        let leaf = schema.column(i);
-        let parts = leaf.path().parts();
-        parts.len() == 1 && parts[0] == column
-    })?;
-    let descriptor = schema.column(index);
-    if !stores_exactly(
-        descriptor.physical_type(),
-        descriptor.logical_type_ref(),
-        descriptor.converted_type(),
-        declared,
-    ) {
-        return None;
-    }
-    let mut range: Option<(i64, i64)> = None;
-    let mut null_count = Some(0u64);
-    for row_group in footer.row_groups() {
-        if row_group.num_rows() == 0 {
-            continue;
-        }
-        let stats = row_group.column(index).statistics()?;
-        null_count = null_count.zip(stats.null_count_opt()).map(|(a, b)| a + b);
-        let bounds = match stats {
-            Statistics::Int32(s) => s
-                .min_opt()
-                .zip(s.max_opt())
-                .map(|(a, b)| (i64::from(*a), i64::from(*b))),
-            Statistics::Int64(s) => s.min_opt().zip(s.max_opt()).map(|(a, b)| (*a, *b)),
-            _ => return None,
-        };
-        let all_null = stats.null_count_opt() == Some(row_group.num_rows() as u64);
-        match bounds {
-            Some(_) if !stats.min_is_exact() || !stats.max_is_exact() => return None,
-            Some((lo, hi)) => {
-                range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
-            }
-            // A row group of nulls only has no bounds to add.
-            None if all_null => {}
-            None => return None,
-        }
-    }
-    let (min, max) = range?;
-    Some(ColumnRange {
-        min,
-        max,
-        null_count,
-    })
-}
-
-/// The plan's file when it keeps one slice of a parquet base file and no log
-/// file, with the size the plan found for it.
-fn single_base_file(opened: &OpenedTable, slices: &[FileSlice]) -> Option<SingleBaseFile> {
-    let [slice] = slices else {
-        return None;
-    };
-    if !slice.log_files.is_empty() {
-        return None;
-    }
-    let base = slice.base_file.as_ref()?;
-    if !base.extension.eq_ignore_ascii_case("parquet") {
-        return None;
-    }
-    let size = base.file_metadata.as_ref().map_or(0, |m| m.size);
-    if size == 0 {
-        return None;
-    }
-    let relative = slice.base_file_relative_path().ok().flatten()?;
-    let url = join_url_segments(&opened.table.base_url(), &[relative.as_str()]).ok()?;
-    Some(SingleBaseFile {
-        store: Arc::clone(opened.footer_store.as_ref()?),
-        path: ObjectPath::from_url_path(url.path()).ok()?,
-        size,
-        footer: OnceLock::new(),
-    })
 }
 
 /// The object path and size of every base file of `slices` the plan found a
@@ -801,12 +624,10 @@ pub fn plan_scan(
             )
             .await
             .map_err(|e| format!("failed to create Hudi reader: {e}"))?;
-        let single_base_file = single_base_file(opened, &slices);
         Ok(ScanPlan {
             reader,
             slices,
             filters,
-            single_base_file,
         })
     })
 }
@@ -2049,212 +1870,5 @@ pub(crate) mod tests {
         for thread in threads {
             thread.join().expect("planning thread");
         }
-    }
-
-    /// The footer `ArrowWriter` writes for `batches` under `props`.
-    fn footer_of(
-        batches: &[RecordBatch],
-        props: parquet::file::properties::WriterProperties,
-    ) -> ParquetMetaData {
-        let mut buf = Vec::new();
-        let mut writer =
-            parquet::arrow::ArrowWriter::try_new(&mut buf, batches[0].schema(), Some(props))
-                .unwrap();
-        for batch in batches {
-            writer.write(batch).unwrap();
-            writer.flush().unwrap();
-        }
-        writer.close().unwrap();
-        parquet::file::metadata::ParquetMetaDataReader::new()
-            .parse_and_finish(&bytes::Bytes::from(buf))
-            .unwrap()
-    }
-
-    fn one_column(name: &str, array: arrow::array::ArrayRef) -> RecordBatch {
-        RecordBatch::try_from_iter_with_nullable([(name, array, true)]).unwrap()
-    }
-
-    fn default_props() -> parquet::file::properties::WriterProperties {
-        parquet::file::properties::WriterProperties::builder().build()
-    }
-
-    #[test]
-    fn a_footer_range_spans_every_row_group_and_counts_their_nulls() {
-        let footer = footer_of(
-            &[
-                one_column("k", Arc::new(Int64Array::from(vec![Some(5), Some(1)]))),
-                one_column("k", Arc::new(Int64Array::from(vec![Some(9), None]))),
-            ],
-            default_props(),
-        );
-        assert_eq!(footer.num_row_groups(), 2);
-        assert_eq!(
-            footer_column_range(&footer, "k", &DataType::Int64),
-            Some(ColumnRange {
-                min: 1,
-                max: 9,
-                null_count: Some(1)
-            })
-        );
-    }
-
-    #[test]
-    fn a_row_group_of_nulls_only_adds_no_bounds() {
-        let footer = footer_of(
-            &[
-                one_column("k", Arc::new(Int32Array::from(vec![None, None]))),
-                one_column("k", Arc::new(Int32Array::from(vec![Some(-3), Some(7)]))),
-            ],
-            default_props(),
-        );
-        assert_eq!(
-            footer_column_range(&footer, "k", &DataType::Int32),
-            Some(ColumnRange {
-                min: -3,
-                max: 7,
-                null_count: Some(2)
-            })
-        );
-        let nulls = footer_of(
-            &[one_column(
-                "k",
-                Arc::new(Int32Array::from(vec![None, None])),
-            )],
-            default_props(),
-        );
-        assert_eq!(footer_column_range(&nulls, "k", &DataType::Int32), None);
-    }
-
-    #[test]
-    fn a_date_column_ranges_over_days() {
-        let footer = footer_of(
-            &[one_column(
-                "d",
-                Arc::new(arrow::array::Date32Array::from(vec![19448, 19450])),
-            )],
-            default_props(),
-        );
-        assert_eq!(
-            footer_column_range(&footer, "d", &DataType::Date32),
-            Some(ColumnRange {
-                min: 19448,
-                max: 19450,
-                null_count: Some(0)
-            })
-        );
-    }
-
-    #[test]
-    fn a_column_stored_unlike_its_declared_type_has_no_range() {
-        let ints = footer_of(
-            &[one_column("k", Arc::new(Int32Array::from(vec![1, 2])))],
-            default_props(),
-        );
-        assert_eq!(footer_column_range(&ints, "k", &DataType::Int64), None);
-        assert_eq!(footer_column_range(&ints, "k", &DataType::Date32), None);
-        let unsigned = footer_of(
-            &[one_column(
-                "k",
-                Arc::new(arrow::array::UInt32Array::from(vec![1, u32::MAX])),
-            )],
-            default_props(),
-        );
-        assert_eq!(footer_column_range(&unsigned, "k", &DataType::Int32), None);
-        let small = footer_of(
-            &[one_column(
-                "k",
-                Arc::new(arrow::array::Int16Array::from(vec![1, 2])),
-            )],
-            default_props(),
-        );
-        assert_eq!(footer_column_range(&small, "k", &DataType::Int32), None);
-        let strings = footer_of(
-            &[one_column("k", Arc::new(StringArray::from(vec!["a", "b"])))],
-            default_props(),
-        );
-        assert_eq!(footer_column_range(&strings, "k", &DataType::Int64), None);
-        assert_eq!(
-            footer_column_range(&ints, "missing", &DataType::Int32),
-            None
-        );
-    }
-
-    #[test]
-    fn a_footer_without_statistics_has_no_range() {
-        let props = parquet::file::properties::WriterProperties::builder()
-            .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
-            .build();
-        let footer = footer_of(
-            &[one_column("k", Arc::new(Int64Array::from(vec![1, 2])))],
-            props,
-        );
-        assert_eq!(footer_column_range(&footer, "k", &DataType::Int64), None);
-    }
-
-    #[test]
-    fn a_nested_field_is_not_taken_for_a_top_level_column() {
-        let inner = arrow::array::StructArray::from(vec![(
-            Arc::new(Field::new("k", DataType::Int64, true)),
-            Arc::new(Int64Array::from(vec![1, 2])) as arrow::array::ArrayRef,
-        )]);
-        let footer = footer_of(&[one_column("s", Arc::new(inner))], default_props());
-        assert_eq!(footer_column_range(&footer, "k", &DataType::Int64), None);
-    }
-
-    fn plan_of(name: &str, filters: Vec<FilterSpec>) -> ScanPlan {
-        let opened = open_table(&fixture(name), None, None).unwrap();
-        plan_scan(&opened, &HudiQueryArgs::default(), filters).unwrap()
-    }
-
-    fn partition(value: &str) -> Vec<FilterSpec> {
-        vec![FilterSpec {
-            column: "byteField".into(),
-            op: "=".into(),
-            values: vec![value.into()],
-        }]
-    }
-
-    #[test]
-    fn a_plan_of_one_base_file_bounds_its_columns() {
-        let plan = plan_of("cow_v6_simplekeygen_nonhivestyle", partition("20"));
-        assert_eq!(plan.slices.len(), 1);
-        assert_eq!(
-            plan.column_range("intField", &DataType::Int32),
-            Some(ColumnRange {
-                min: 25000,
-                max: 25000,
-                null_count: Some(0)
-            })
-        );
-        // 2023-04-02
-        assert_eq!(
-            plan.column_range("dateField", &DataType::Date32),
-            Some(ColumnRange {
-                min: 19449,
-                max: 19449,
-                null_count: Some(0)
-            })
-        );
-        assert_eq!(plan.column_range("name", &DataType::Utf8), None);
-    }
-
-    #[test]
-    fn a_plan_of_several_files_or_a_log_file_bounds_nothing() {
-        let all = plan_of("cow_v6_simplekeygen_nonhivestyle", Vec::new());
-        assert!(all.slices.len() > 1);
-        assert_eq!(all.column_range("intField", &DataType::Int32), None);
-        let merged = plan_of("mor_v6_simplekeygen_nonhivestyle", partition("10"));
-        assert_eq!(merged.slices.len(), 1);
-        assert!(!merged.slices[0].log_files.is_empty());
-        assert_eq!(merged.column_range("intField", &DataType::Int32), None);
-        let base_only = plan_of("mor_v6_simplekeygen_nonhivestyle", partition("20"));
-        assert_eq!(
-            base_only.column_range("intField", &DataType::Int32),
-            Some(ColumnRange {
-                min: 25000,
-                max: 25000,
-                null_count: Some(0)
-            })
-        );
     }
 }

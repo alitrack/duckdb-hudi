@@ -117,19 +117,6 @@ int hudi_pending_plan_take(HudiPendingPlan *pending, HudiPlan **out);
 // Frees a handle that is not going to be taken.
 void hudi_pending_plan_free(HudiPendingPlan *pending);
 int hudi_plan_info(const HudiPlan *plan, HudiPlanInfo *out);
-
-// A column's values across every row a plan can return.
-typedef struct HudiColumnRange {
-	int64_t min;
-	int64_t max;
-	// Nulls among the rows, or -1 when unknown.
-	int64_t null_count;
-} HudiColumnRange;
-
-// Sets *found to 1 and fills out when the plan reads one parquet base file
-// alone whose footer bounds `column` exactly (integer and date columns stored
-// as declared), else sets *found to 0.
-int hudi_plan_column_range(const HudiPlan *plan, const char *column, HudiColumnRange *out, int *found);
 // Streams slice slice_index projected to columns (in that order) and masked by
 // the plan's filters, in batches of about batch_size rows.
 int hudi_plan_slice_stream(const HudiPlan *plan, size_t slice_index, const char *const *columns, size_t n_columns,

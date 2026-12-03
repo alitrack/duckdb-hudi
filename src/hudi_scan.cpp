@@ -14,7 +14,6 @@
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/planner/table_filter_state.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
-#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 
 namespace duckdb {
@@ -127,22 +126,10 @@ void HudiScanBindData::StartPlan(ClientContext &context) {
 shared_ptr<HudiPlanHandle> HudiScanBindData::EnsurePlan() {
 	lock_guard<mutex> guard(lock);
 	if (!plan || planned_filters != filters) {
-		for (auto &filter : bounded_filters) {
-			if (std::find(filters.begin(), filters.end(), filter) == filters.end()) {
-				throw InternalException("hudi_scan: a plan dropped a filter of the plan its column bounds came from");
-			}
-		}
 		plan = CreatePlan(*this, filters);
 		planned_filters = filters;
 	}
 	return plan;
-}
-
-shared_ptr<HudiPlanHandle> HudiScanBindData::EnsureBoundedPlan() {
-	auto result = EnsurePlan();
-	lock_guard<mutex> guard(lock);
-	bounded_filters = planned_filters;
-	return result;
 }
 
 HudiPlanInfo HudiScanBindData::Totals() {
@@ -541,62 +528,6 @@ static unique_ptr<NodeStatistics> HudiScanCardinality(ClientContext &context, co
 	return make_uniq<NodeStatistics>(rows);
 }
 
-// Bounds the optimizer may rely on, so only the exact ones of a plan that
-// reads one base file alone: DuckDB uses them to order joins and to drop
-// filters and work they show to be redundant.
-static unique_ptr<BaseStatistics> HudiScanStatistics(ClientContext &context, const FunctionData *bind_data_p,
-                                                     column_t column_index) {
-	auto &bind = bind_data_p->CastNoConst<HudiScanBindData>();
-	if (IsVirtualColumn(column_index) || column_index >= bind.names.size()) {
-		return nullptr;
-	}
-	auto &type = bind.types[column_index];
-	if (type.id() != LogicalTypeId::BIGINT && type.id() != LogicalTypeId::INTEGER &&
-	    type.id() != LogicalTypeId::DATE) {
-		return nullptr;
-	}
-	auto plan = bind.EnsureBoundedPlan();
-	HudiColumnRange range {};
-	int found = 0;
-	if (hudi_plan_column_range(plan->ptr, bind.names[column_index].c_str(), &range, &found) != 0) {
-		ThrowHudiError("read_hudi");
-	}
-	if (!found) {
-		return nullptr;
-	}
-	auto stats = NumericStats::CreateUnknown(type);
-	switch (type.id()) {
-	case LogicalTypeId::BIGINT:
-		NumericStats::SetMin(stats, Value::BIGINT(range.min));
-		NumericStats::SetMax(stats, Value::BIGINT(range.max));
-		break;
-	case LogicalTypeId::INTEGER:
-		NumericStats::SetMin(stats, Value::INTEGER(NumericCast<int32_t>(range.min)));
-		NumericStats::SetMax(stats, Value::INTEGER(NumericCast<int32_t>(range.max)));
-		break;
-	default:
-		NumericStats::SetMin(stats, Value::DATE(date_t(NumericCast<int32_t>(range.min))));
-		NumericStats::SetMax(stats, Value::DATE(date_t(NumericCast<int32_t>(range.max))));
-		break;
-	}
-	if (range.null_count == 0) {
-		stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
-	}
-	return stats.ToUnique();
-}
-
-// A copy of the scan would bind again without the kernel filters pushed into
-// this one, while its table filters may already lack those the column bounds
-// showed to be redundant. Refusing to serialize keeps the optimizer from
-// copying it.
-static void HudiScanSerialize(Serializer &, const optional_ptr<FunctionData>, const BoundTableFunction &) {
-	throw NotImplementedException("hudi_scan cannot be serialized");
-}
-
-static unique_ptr<FunctionData> HudiScanDeserialize(Deserializer &, BoundTableFunction &) {
-	throw NotImplementedException("hudi_scan cannot be deserialized");
-}
-
 // The empty column lets a count(*) project nothing, so the scan reads only
 // the narrowest column to count rows instead of whatever column comes first.
 static virtual_column_map_t HudiVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data) {
@@ -623,10 +554,7 @@ TableFunction HudiReadFunction() {
 	function.to_string = HudiScanToString;
 	function.get_metrics = HudiScanGetMetrics;
 	function.cardinality = HudiScanCardinality;
-	function.statistics = HudiScanStatistics;
 	function.get_virtual_columns = HudiVirtualColumns;
-	function.SetSerializeCallback(HudiScanSerialize);
-	function.SetDeserializeCallback(HudiScanDeserialize);
 	return function;
 }
 
