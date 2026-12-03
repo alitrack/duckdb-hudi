@@ -303,16 +303,23 @@ void HudiPushdownComplexFilter(ClientContext &context, LogicalGet &get, Function
 	}
 	if (!get.table_filters.HasFilters()) {
 		bind.filters = std::move(translated);
-		return;
-	}
-	// A later optimizer pass hands down only the filters that did not become
-	// table filters; the earlier translations still hold, since the scan keeps
-	// applying those table filters and DuckDB's plan keeps the rest.
-	for (auto &spec : translated) {
-		if (std::find(bind.filters.begin(), bind.filters.end(), spec) == bind.filters.end()) {
-			bind.filters.push_back(std::move(spec));
+	} else {
+		// A later optimizer pass hands down only the filters that did not become
+		// table filters; the earlier translations still hold, since the scan keeps
+		// applying those table filters and DuckDB's plan keeps the rest.
+		for (auto &spec : translated) {
+			if (std::find(bind.filters.begin(), bind.filters.end(), spec) == bind.filters.end()) {
+				bind.filters.push_back(std::move(spec));
+			}
 		}
 	}
+	// Filter pushdown reaches each scan, also one without filters, before the
+	// scan's plan is first needed: by join ordering when hudi_row_estimate is
+	// on, else by scan init or EXPLAIN. Starting it here lets the plans of a
+	// statement's scans run side by side. Bind starts none: its plan would lack
+	// the filters, and a statement that only binds (DESCRIBE, CREATE VIEW) never
+	// reads it. A later pass that adds filters starts a plan under its own key.
+	bind.StartPlan(context);
 }
 
 } // namespace duckdb
