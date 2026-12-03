@@ -55,8 +55,7 @@ struct HudiScanBindData : public TableFunctionData {
 	HudiPlanInfo Totals();
 
 	// A copy the optimizer makes of the scan reads the same table entry with
-	// the same filters, so it plans the same files and keeps to the column
-	// bounds this scan gave.
+	// the same filters, so it plans the same files.
 	void Serialize(Serializer &serializer);
 	static unique_ptr<HudiScanBindData> Deserialize(Deserializer &deserializer);
 
