@@ -7,8 +7,9 @@
 //! the sink owns. Listing, writes, deletes and copies go to a fallback store
 //! built from the table URI and storage options the way hudi-rs builds its own.
 //! A file the store has just listed is read with the size, modification time
-//! and version tag the listing reported, so the engine need not ask the store
-//! for them before reading.
+//! and version tag the listing reported, and a base file a plan has just found
+//! with the size the plan found, so the engine need not ask the store for them
+//! before reading.
 #![allow(clippy::missing_safety_doc)]
 
 use std::collections::{HashMap, HashSet};
@@ -117,6 +118,15 @@ enum Request {
     Bytes(Option<GetRange>),
 }
 
+impl Request {
+    fn is_bounded(&self) -> bool {
+        matches!(
+            self,
+            Request::Head | Request::Bytes(Some(GetRange::Bounded(_)))
+        )
+    }
+}
+
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// What a listing reported for a file, offered to the engine's read so it can
@@ -167,6 +177,15 @@ struct HintState {
     bypassed: HashSet<Path>,
 }
 
+impl HintState {
+    fn insert(&mut self, location: Path, hint: Hint, at: Instant) {
+        if self.listed.len() >= MAX_HINTS && !self.listed.contains_key(&location) {
+            self.listed.clear();
+        }
+        self.listed.insert(location, (hint, at));
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Lookup {
     Hint(Hint),
@@ -198,13 +217,37 @@ impl Hints {
             last_modified_us: meta.last_modified.timestamp_micros(),
             version,
         };
-        let mut state = self.state();
-        if state.listed.len() >= MAX_HINTS && !state.listed.contains_key(&meta.location) {
-            state.listed.clear();
+        self.state()
+            .insert(meta.location.clone(), hint, Instant::now());
+    }
+
+    /// Offer the sizes a plan found for its base files, with no modification
+    /// time or version: the metadata table records only sizes. A read offered one
+    /// skips the store's metadata request and does not check the file's
+    /// version, which only a file written once allows. A fresh listing's fuller
+    /// report is kept.
+    fn record_sizes(&self, files: impl IntoIterator<Item = (Path, u64)>) {
+        if !self.enabled {
+            return;
         }
-        state
-            .listed
-            .insert(meta.location.clone(), (hint, Instant::now()));
+        let now = Instant::now();
+        let mut state = self.state();
+        for (location, size) in files {
+            if !written_once(&location) {
+                continue;
+            }
+            let listed = state.listed.get(&location).is_some_and(|(hint, at)| {
+                !hint.version.is_empty() && now.duration_since(*at) < HINT_TTL
+            });
+            if !listed {
+                let hint = Hint {
+                    size,
+                    last_modified_us: 0,
+                    version: String::new(),
+                };
+                state.insert(location, hint, now);
+            }
+        }
     }
 
     fn lookup(&self, location: &Path) -> Lookup {
@@ -399,8 +442,10 @@ pub unsafe extern "C" fn hudi_read_sink_set_info(
 /// The size, modification time (microseconds since the epoch) and version tag
 /// a listing reported for the file. Returns 1 and fills the out-pointers when
 /// there is one; the engine may then open the file without asking the store
-/// for them. `tag` points into the sink and stays valid for the read. Returns 0
-/// when there is none or an out-pointer is null.
+/// for them. The tag is empty, and the time 0, when only the file's size is
+/// known; the file is then not checked against a version. `tag` points into
+/// the sink and stays valid for the read. Returns 0 when there is none or an
+/// out-pointer is null.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_read_sink_hint(
     sink: *const HudiReadSink,
@@ -502,6 +547,13 @@ impl DuckDbObjectStore {
         }
     }
 
+    /// Offer the sizes a plan found for its base files to their reads, so a
+    /// read of a file the plan found without listing it (through the metadata
+    /// table) skips the engine's metadata request too.
+    pub(crate) fn offer_sizes(&self, files: impl IntoIterator<Item = (Path, u64)>) {
+        self.hints.record_sizes(files);
+    }
+
     /// The full URI of `location` under the store root.
     fn uri_of(&self, location: &Path) -> object_store::Result<CString> {
         CString::new(format!("{}/{location}", self.root)).map_err(|e| {
@@ -512,9 +564,9 @@ impl DuckDbObjectStore {
         })
     }
 
-    /// Read `location` through the engine, offering what a fresh listing
-    /// reported for it. `None` when the file is to be read from the fallback
-    /// store instead: a read offered the listing's report found the file
+    /// Read `location` through the engine, offering what a fresh listing or
+    /// plan reported for it. `None` when the file is to be read from the
+    /// fallback store instead: a read offered that report found the file
     /// changed before the engine returned anything of it, and the engine may
     /// keep that report for the rest of its query (httpfs's per-query metadata
     /// cache), so a second engine read would fail the same way. Once the engine
@@ -527,6 +579,9 @@ impl DuckDbObjectStore {
     ) -> object_store::Result<Option<Fetched>> {
         let hint = match self.hints.lookup(location) {
             Lookup::Bypassed => return Ok(None),
+            // A size alone cannot bound a whole, offset or suffix read: a
+            // wrong one would cut it short with no error.
+            Lookup::Hint(hint) if hint.version.is_empty() && !request.is_bounded() => None,
             Lookup::Hint(hint) => Some(hint),
             Lookup::Unknown => None,
         };
@@ -1211,6 +1266,83 @@ pub(crate) mod tests {
         let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
         let meta = metas.iter().find(|m| m.location.as_ref() == "t/a").unwrap();
         assert_eq!(hints, vec![expected_hint(meta)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_planned_file_is_read_with_the_size_its_plan_found() {
+        let mut mock = MockIo::default();
+        mock.files
+            .insert("s3://bucket/t/a".into(), b"aaaa".to_vec());
+        mock.files.insert("s3://bucket/t/b".into(), b"bb".to_vec());
+        mock.files.insert(
+            "s3://bucket/t/.hoodie/hoodie.properties".into(),
+            b"p".to_vec(),
+        );
+        let (store, mock, metas) = listed_store(mock, &[("t/b", b"bb")]).await;
+        let _: Vec<_> = store.list(None).collect().await;
+
+        store.offer_sizes([
+            (Path::from("t/a"), 4),
+            (Path::from("t/b"), 9),
+            (Path::from("t/.hoodie/hoodie.properties"), 1),
+        ]);
+        store.get_range(&Path::from("t/a"), 0..2).await.unwrap();
+        store.get_range(&Path::from("t/b"), 0..1).await.unwrap();
+        store
+            .get_range(&Path::from("t/.hoodie/hoodie.properties"), 0..1)
+            .await
+            .unwrap();
+
+        // A size alone carries no version; a fresh listing's fuller report
+        // stays; a file rewritten in place is never offered one.
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        assert_eq!(
+            hints,
+            vec![Some((4, 0, String::new())), expected_hint(&metas[0]), None]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_planned_size_is_offered_only_to_reads_it_bounds() {
+        let mut mock = MockIo::default();
+        mock.files
+            .insert("s3://bucket/t/a".into(), b"0123456789".to_vec());
+        let (store, mock, _) = listed_store(mock, &[]).await;
+
+        store.offer_sizes([(Path::from("t/a"), 4)]);
+        let location = Path::from("t/a");
+        store.head(&location).await.unwrap();
+        let range = GetOptions::new().with_range(Some(GetRange::Bounded(0..2)));
+        store.get_opts(&location, range).await.unwrap();
+        let whole = store.get(&location).await.unwrap();
+        assert_eq!(whole.bytes().await.unwrap().as_ref(), b"0123456789");
+        for range in [GetRange::Offset(2), GetRange::Suffix(3)] {
+            let options = GetOptions::new().with_range(Some(range));
+            store.get_opts(&location, options).await.unwrap();
+        }
+
+        let sized = Some((4, 0, String::new()));
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        assert_eq!(hints, vec![sized.clone(), sized, None, None, None]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_planned_file_whose_size_is_rejected_is_read_from_the_fallback_store() {
+        let mut mock = MockIo::default();
+        mock.files
+            .insert("s3://bucket/t/a".into(), b"AAAA".to_vec());
+        mock.changed.push("s3://bucket/t/a".into());
+        let (store, mock, _) = listed_store(mock, &[("t/a", b"aaaa")]).await;
+
+        // A first engine read past the file's end fails as changed, as
+        // httpfs's 416 does, and the fallback store serves it.
+        store.offer_sizes([(Path::from("t/a"), 9)]);
+        let read = store.get_range(&Path::from("t/a"), 0..4).await.unwrap();
+        assert_eq!(read.as_ref(), b"aaaa");
+        store.get_range(&Path::from("t/a"), 0..4).await.unwrap();
+
+        let hints = unsafe { &*mock }.hints.lock().unwrap().clone();
+        assert_eq!(hints, vec![Some((9, 0, String::new()))]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -73,7 +73,8 @@ int hudi_read_sink_set_info(HudiReadSink *sink, uint64_t size, int64_t last_modi
 void hudi_read_sink_set_version(HudiReadSink *sink, const char *tag, size_t len);
 // Returns 1 and sets the size, modification time and version tag a listing
 // reported for the file, which `read` may open it with instead of asking the
-// store; 0 when there is none. `tag` stays valid until `read` returns.
+// store; 0 when there is none. The tag is empty, and the time 0, when only the
+// size is known. `tag` stays valid until `read` returns.
 int hudi_read_sink_hint(const HudiReadSink *sink, uint64_t *size, int64_t *last_modified_us, const char **tag,
                         size_t *tag_len);
 void hudi_read_sink_set_error(HudiReadSink *sink, const char *message, size_t len);

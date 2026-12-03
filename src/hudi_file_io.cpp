@@ -81,7 +81,8 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 		const char *hinted_tag = nullptr;
 		size_t hinted_tag_len = 0;
 		if (hudi_read_sink_hint(sink, &hinted_size, &hinted_modified_us, &hinted_tag, &hinted_tag_len) == 1) {
-			// With all three, httpfs opens the file without a HEAD request.
+			// With all three, httpfs opens the file without a HEAD request. An
+			// empty tag, sent when only the size is known, skips its version check.
 			auto &options = info.extended_info->options;
 			options["file_size"] = Value::UBIGINT(hinted_size);
 			options["last_modified"] = Value::TIMESTAMP(Timestamp::FromEpochMicroSeconds(hinted_modified_us));
