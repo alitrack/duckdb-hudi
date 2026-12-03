@@ -2,6 +2,8 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "hudi_ffi.hpp"
 #include "hudi_table_cache.hpp"
@@ -51,6 +53,12 @@ struct HudiScanBindData : public TableFunctionData {
 	shared_ptr<HudiPlanHandle> EnsurePlan();
 	// The slice and partition counts of the unfiltered read, for EXPLAIN.
 	HudiPlanInfo Totals();
+
+	// A copy the optimizer makes of the scan reads the same table entry with
+	// the same filters, so it plans the same files and keeps to the column
+	// bounds this scan gave.
+	void Serialize(Serializer &serializer);
+	static unique_ptr<HudiScanBindData> Deserialize(Deserializer &deserializer);
 
 	// The table and plan are as of the bind, so a prepared statement binds
 	// again at every execution.
