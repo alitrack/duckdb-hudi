@@ -171,6 +171,21 @@ static bool NamedParameter(const TableFunctionBindInput &input, const string &na
 	return true;
 }
 
+// Opens the table of `bind` and reads its schema.
+static void OpenTable(ClientContext &context, HudiScanBindData &bind) {
+	bind.table = HudiTableCache::Get(context, bind.uri, bind.hudi_options);
+	ArrowSchemaWrapper schema;
+	if (hudi_table_schema(bind.table->handle->ptr, &schema.arrow_schema) != 0) {
+		ThrowHudiError("hudi_scan");
+	}
+	if (schema.arrow_schema.n_children < 1) {
+		throw InvalidInputException("hudi_scan: the table at %s has no columns", bind.uri);
+	}
+	ArrowTableFunction::PopulateArrowTableSchema(context, bind.arrow_table, schema.arrow_schema);
+	bind.names = bind.arrow_table.GetNames();
+	bind.types = bind.arrow_table.GetTypes();
+}
+
 static unique_ptr<FunctionData> HudiScanBind(ClientContext &context, TableFunctionBindInput &input,
                                              vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<HudiScanBindData>();
@@ -191,18 +206,7 @@ static unique_ptr<FunctionData> HudiScanBind(ClientContext &context, TableFuncti
 		    "hudi_scan: `as_of` (time-travel snapshot) and `start`/`end` (incremental) are mutually exclusive");
 	}
 
-	result->table = HudiTableCache::Get(context, result->uri, result->hudi_options);
-
-	ArrowSchemaWrapper schema;
-	if (hudi_table_schema(result->table->handle->ptr, &schema.arrow_schema) != 0) {
-		ThrowHudiError("hudi_scan");
-	}
-	if (schema.arrow_schema.n_children < 1) {
-		throw InvalidInputException("hudi_scan: the table at %s has no columns", result->uri);
-	}
-	ArrowTableFunction::PopulateArrowTableSchema(context, result->arrow_table, schema.arrow_schema);
-	result->names = result->arrow_table.GetNames();
-	result->types = result->arrow_table.GetTypes();
+	OpenTable(context, *result);
 	for (auto &name : result->names) {
 		names.emplace_back(name);
 	}
@@ -585,16 +589,73 @@ static unique_ptr<BaseStatistics> HudiScanStatistics(ClientContext &context, con
 	return stats.ToUnique();
 }
 
-// A copy of the scan would bind again without the kernel filters pushed into
-// this one, while its table filters may already lack those the column bounds
-// showed to be redundant. Refusing to serialize keeps the optimizer from
-// copying it.
-static void HudiScanSerialize(Serializer &, const optional_ptr<FunctionData>, const BoundTableFunction &) {
-	throw NotImplementedException("hudi_scan cannot be serialized");
+static void WriteFilters(Serializer &serializer, field_id_t field_id, const char *tag,
+                         const vector<HudiFilterSpec> &filters) {
+	serializer.WriteList(field_id, tag, filters.size(), [&](Serializer::List &list, idx_t i) {
+		list.WriteObject([&](Serializer &object) {
+			object.WriteProperty(100, "column", filters[i].column);
+			object.WriteProperty(101, "op", filters[i].op);
+			object.WriteProperty(102, "values", filters[i].values);
+		});
+	});
 }
 
-static unique_ptr<FunctionData> HudiScanDeserialize(Deserializer &, BoundTableFunction &) {
-	throw NotImplementedException("hudi_scan cannot be deserialized");
+static vector<HudiFilterSpec> ReadFilters(Deserializer &deserializer, field_id_t field_id, const char *tag) {
+	vector<HudiFilterSpec> filters;
+	deserializer.ReadList(field_id, tag, [&](Deserializer::List &list, idx_t) {
+		list.ReadObject([&](Deserializer &object) {
+			HudiFilterSpec filter;
+			object.ReadProperty(100, "column", filter.column);
+			object.ReadProperty(101, "op", filter.op);
+			object.ReadProperty(102, "values", filter.values);
+			filters.push_back(std::move(filter));
+		});
+	});
+	return filters;
+}
+
+void HudiScanBindData::Serialize(Serializer &serializer) {
+	lock_guard<mutex> guard(lock);
+	serializer.WriteProperty(100, "uri", uri);
+	serializer.WriteProperty(101, "hudi_options", hudi_options);
+	serializer.WriteProperty(102, "has_as_of", has_as_of);
+	serializer.WriteProperty(103, "as_of", as_of);
+	serializer.WriteProperty(104, "has_start", has_start);
+	serializer.WriteProperty(105, "start", start);
+	serializer.WriteProperty(106, "has_end", has_end);
+	serializer.WriteProperty(107, "end", end);
+	serializer.WriteProperty(108, "plan_query", plan_query);
+	WriteFilters(serializer, 109, "filters", filters);
+	WriteFilters(serializer, 110, "bounded_filters", bounded_filters);
+}
+
+unique_ptr<HudiScanBindData> HudiScanBindData::Deserialize(Deserializer &deserializer) {
+	auto &context = deserializer.Get<ClientContext &>();
+	auto result = make_uniq<HudiScanBindData>();
+	deserializer.ReadProperty(100, "uri", result->uri);
+	deserializer.ReadProperty(101, "hudi_options", result->hudi_options);
+	deserializer.ReadProperty(102, "has_as_of", result->has_as_of);
+	deserializer.ReadProperty(103, "as_of", result->as_of);
+	deserializer.ReadProperty(104, "has_start", result->has_start);
+	deserializer.ReadProperty(105, "start", result->start);
+	deserializer.ReadProperty(106, "has_end", result->has_end);
+	deserializer.ReadProperty(107, "end", result->end);
+	deserializer.ReadProperty(108, "plan_query", result->plan_query);
+	result->filters = ReadFilters(deserializer, 109, "filters");
+	result->bounded_filters = ReadFilters(deserializer, 110, "bounded_filters");
+	// Within a statement this is the entry the scan read, so the copy sees the
+	// same snapshot.
+	OpenTable(context, *result);
+	return result;
+}
+
+static void HudiScanSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
+                              const BoundTableFunction &) {
+	bind_data->CastNoConst<HudiScanBindData>().Serialize(serializer);
+}
+
+static unique_ptr<FunctionData> HudiScanDeserialize(Deserializer &deserializer, BoundTableFunction &) {
+	return HudiScanBindData::Deserialize(deserializer);
 }
 
 // The empty column lets a count(*) project nothing, so the scan reads only
