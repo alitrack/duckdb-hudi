@@ -15,7 +15,7 @@ crate-type = ["staticlib", "rlib"]
 # hudi-rs kernel. default-features=false drops `spill-rocksdb` (the MOR
 # merge spill layer, built from source via bindgen) to keep the build light;
 # a COW read needs no spill. Re-enable for large MOR merges.
-hudi = { git = "https://github.com/yihua/hudi-rs", rev = "d6364c7d359b334852269e6723ea794b00e2e062", default-features = false }
+hudi = { git = "https://github.com/apache/hudi-rs", rev = "4f776ba261a0bc7627e10807ac9b460736570cd5", default-features = false }
 # Same major as hudi-core's own parquet/arrow deps (59) so footer types
 # unify: `hudi_stats` feeds `ParquetMetaDataReader` output straight into
 # `StatisticsContainer::from_parquet_metadata`.
