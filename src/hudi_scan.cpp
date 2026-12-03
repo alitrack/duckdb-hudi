@@ -585,6 +585,18 @@ static unique_ptr<BaseStatistics> HudiScanStatistics(ClientContext &context, con
 	return stats.ToUnique();
 }
 
+// A copy of the scan would bind again without the kernel filters pushed into
+// this one, while its table filters may already lack those the column bounds
+// showed to be redundant. Refusing to serialize keeps the optimizer from
+// copying it.
+static void HudiScanSerialize(Serializer &, const optional_ptr<FunctionData>, const BoundTableFunction &) {
+	throw NotImplementedException("hudi_scan cannot be serialized");
+}
+
+static unique_ptr<FunctionData> HudiScanDeserialize(Deserializer &, BoundTableFunction &) {
+	throw NotImplementedException("hudi_scan cannot be deserialized");
+}
+
 // The empty column lets a count(*) project nothing, so the scan reads only
 // the narrowest column to count rows instead of whatever column comes first.
 static virtual_column_map_t HudiVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data) {
@@ -613,6 +625,8 @@ TableFunction HudiReadFunction() {
 	function.cardinality = HudiScanCardinality;
 	function.statistics = HudiScanStatistics;
 	function.get_virtual_columns = HudiVirtualColumns;
+	function.SetSerializeCallback(HudiScanSerialize);
+	function.SetDeserializeCallback(HudiScanDeserialize);
 	return function;
 }
 
