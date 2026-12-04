@@ -22,10 +22,18 @@ SELECT * FROM hudi_scan('/path/to/hudi_table');
 SELECT * FROM hudi_scan('/path/to/table', as_of => '20250117083125837');
 
 -- Incremental: rows changed in (start, end]. `end` is a reserved word in DuckDB,
--- so quote it as a named parameter.
+-- so quote it as a named parameter. The bounds' meaning depends on the
+-- table's timeline layout: on table version 8+ (layout v2) they are commit
+-- *completion* times, on older tables (v6/v7, layout v1) they are *requested*
+-- times. `hudi_commits` carries both, so an incremental job stores its
+-- watermark from the column matching its table's version:
 SELECT * FROM hudi_scan('/path/to/table',
     start => '20250117083125837',
     "end" => '20250117083136333');
+-- v8+/v9 table (timeline layout v2): bounds are completion times
+SELECT * FROM hudi_scan('/path/to/v9table',
+    start => '20260307162438653',
+    "end" => '20260307162441724');   -- (completion of commit 1, completion of commit 2]
 
 -- A lone `start` reads the changes from `start` up to the latest commit.
 SELECT * FROM hudi_scan('/path/to/table', start => '20250117083125837');
@@ -45,8 +53,8 @@ rejects combining them.
 | Named param   | Type      | Meaning                                                            |
 |---------------|-----------|--------------------------------------------------------------------|
 | `as_of`       | VARCHAR   | Time-travel to the latest commit `<=` this instant.                |
-| `start`       | VARCHAR   | Incremental lower bound (exclusive). Pair with `end` for a window. |
-| `end`         | VARCHAR   | Incremental upper bound (inclusive). Reserved word — quote it.     |
+| `start`       | VARCHAR   | Incremental lower bound (exclusive); a completion time on v8+ tables, a requested time before. Pair with `end` for a window. |
+| `end`         | VARCHAR   | Incremental upper bound (inclusive, same version-dependent meaning); reserved word — quote it.     |
 | `hudi_option` | VARCHAR   | `k=v; k2=v2` passthrough of Hudi reader config (creds, tuning).    |
 
 **Read-optimized queries.** On Merge-on-Read tables, pass
@@ -285,7 +293,11 @@ first step in "more Hudi indexes under DuckDB SQL". Both are kernel-sourced (no
 hand-rolled parsing) and bridge through the same Arrow path as `hudi_scan`.
 
 ```sql
--- The commit timeline, one row per completed commit.
+-- The commit timeline, one row per completed commit. `timestamp` is the
+-- requested time; `completion` is the completion time (NULL on some older
+-- entries). Incremental watermarks use `completion` on v8+ tables and
+-- `timestamp` on older ones, so an incremental job can save its cursor from
+-- the right column:
 SELECT timestamp, action, completion, epoch_millis
 FROM hudi_commits('/path/to/table');
 -- → 20250117083125837 | commit | NULL | 1737131485837
