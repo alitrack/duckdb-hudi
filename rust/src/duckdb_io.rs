@@ -145,13 +145,24 @@ const HINT_TTL: Duration = Duration::from_secs(10);
 /// Entries kept before the maps start over, bounding their memory.
 const MAX_HINTS: usize = 16_384;
 
-/// Whether Hudi writes `location` once and never rewrites it in place: data
+/// Whether a file name is a Hudi write-once log file, whose blocks are
+/// appended as new instants complete: a data file's log, `.f1_20240101.log.1_0-1-1`,
+/// or a metadata-table partition's log.
+fn is_hudi_log(name: &str) -> bool {
+    name.contains(".log.")
+}
+
+/// Whether Hudi writes `location` once and never rewrites it in place: base
 /// files, completed instants and metadata-table partition files. Table configs
-/// and the timeline history's version files under `.hoodie/` change in place.
+/// and the timeline history's version files under `.hoodie/` change in place,
+/// and a data file's log file is appended to as new instants complete, so a
+/// cached copy of it must be revalidated.
 fn written_once(location: &Path) -> bool {
     let parts: Vec<_> = location.parts().collect();
     let Some(at) = parts.iter().position(|p| p.as_ref() == ".hoodie") else {
-        return true;
+        // A data file: a base file is written once; a log file is appended to.
+        let last = parts.last().map(|p| p.as_ref());
+        return !last.map(|n| is_hudi_log(n)).unwrap_or(false);
     };
     match &parts[at + 1..] {
         [name] => name.as_ref().starts_with(|c: char| c.is_ascii_digit()),
@@ -1460,7 +1471,7 @@ pub(crate) mod tests {
     fn only_files_hudi_writes_once_are_hinted() {
         for (path, once) in [
             ("t/p=1/f1_0-1-1_20240101.parquet", true),
-            ("t/p=1/.f1_20240101.log.1_0-1-1", true),
+            ("t/p=1/.f1_20240101.log.1_0-1-1", false),
             ("t/.hoodie/20240418173551906.commit", true),
             (
                 "t/.hoodie/timeline/20240418173551906_20240418173552000.commit",

@@ -69,13 +69,19 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 			return HUDI_IO_ERROR;
 		}
 		OpenFileInfo info(uri_p);
-		// Overrides validate_external_file_cache. Base and log files are written
-		// once, so their cached blocks are served without asking the store again;
-		// the timeline and table config under .hoodie/ change in place, so theirs
-		// are always validated.
+		// Overrides validate_external_file_cache. Base files are written once,
+		// so their cached blocks are served without asking the store again. The
+		// timeline and table config under .hoodie/ change in place, and a data
+		// file's log is appended to as new instants complete, so those are always
+		// validated: a cached copy of a grown log would otherwise serve its old
+		// size and miss the appended blocks.
 		info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+		auto in_hoodie = info.path.find("/.hoodie/") != string::npos;
+		auto slash = info.path.find_last_of('/');
+		auto name = (slash == string::npos ? info.path : info.path.substr(slash + 1));
+		auto is_data_log = !in_hoodie && name.find(".log.") != string::npos;
 		info.extended_info->options["validate_external_file_cache"] =
-		    Value::BOOLEAN(info.path.find("/.hoodie/") != string::npos);
+		    Value::BOOLEAN(in_hoodie || is_data_log);
 		uint64_t hinted_size = 0;
 		int64_t hinted_modified_us = 0;
 		const char *hinted_tag = nullptr;
