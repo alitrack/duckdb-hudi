@@ -49,6 +49,12 @@ rejects combining them.
 | `end`         | VARCHAR   | Incremental upper bound (inclusive). Reserved word — quote it.     |
 | `hudi_option` | VARCHAR   | `k=v; k2=v2` passthrough of Hudi reader config (creds, tuning).    |
 
+**Read-optimized queries.** On Merge-on-Read tables, pass
+`hudi_option => 'hoodie.read.use.read_optimized.mode=true'` to skip log-file
+merging and read only the base Parquet files: faster, but the result reflects
+the latest compaction rather than the latest commit. The default is a merged
+snapshot (base + logs).
+
 The result schema is the kernel's Arrow schema mapped by DuckDB's Arrow reader,
 so every Arrow type the kernel can emit (decimal, timestamp-with-tz,
 list/map/struct, interval, binary, …) flows through unchanged. A local path may
@@ -410,7 +416,10 @@ duckdb -unsigned -c "LOAD '/abs/path/hudi.duckdb_extension'; SELECT * FROM hudi_
 
 `hudi` is built with `default-features = false`, dropping `spill-rocksdb` (the
 MOR merge spill layer). COW reads and typical MOR merges need no spill; re-enable
-the feature for very large MOR merges that would otherwise spill.
+the feature for very large MOR merges that would otherwise spill. Without it
+there is no spill fallback: a single file slice whose log files exceed available
+memory cannot be merged in the shipped build — keep such tables compacted on the
+writer side, or build the extension with `spill-rocksdb` enabled.
 
 ### Windows
 
