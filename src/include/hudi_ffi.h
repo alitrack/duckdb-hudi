@@ -57,6 +57,11 @@ typedef struct HudiReadSink HudiReadSink;
 #define HUDI_IO_ERROR 2
 #define HUDI_IO_DENIED 3
 #define HUDI_IO_CHANGED 4
+// The engine's *host* (a DuckDB file system) denied the read under its own
+// policy (e.g. `disabled_filesystems`); the message is in the sink. Unlike
+// `HUDI_IO_DENIED` this is a local authorization, not a remote credential
+// failure, so it must never be routed to the hudi-rs native I/O fallback.
+#define HUDI_IO_HOST_DENIED 5
 
 typedef struct HudiFileIo {
 	void *ctx;

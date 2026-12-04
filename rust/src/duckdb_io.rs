@@ -42,6 +42,11 @@ pub const HUDI_IO_DENIED: i32 = 3;
 /// The file is not the version the read was offered (see
 /// `hudi_read_sink_hint`); the message is in the sink.
 pub const HUDI_IO_CHANGED: i32 = 4;
+/// The engine's *host* (a DuckDB file system) denied the read under its own
+/// policy (e.g. `disabled_filesystems`); the message is in the sink. Unlike
+/// `HUDI_IO_DENIED` this must never trigger the open-table fallback to hudi-rs
+/// native I/O.
+pub const HUDI_IO_HOST_DENIED: i32 = 5;
 
 /// Read `uri` (NUL-terminated) into `sink`. Called from tokio blocking threads,
 /// concurrently, so it must be thread-safe.
@@ -323,6 +328,10 @@ struct Fetched {
 enum IoFailure {
     NotFound(String),
     Denied(String),
+    /// A *host* denial (a DuckDB file-system policy, e.g. `disabled_filesystems`):
+    /// must not produce `AccessDenied`, or the open-table fallback would bypass
+    /// the host's policy.
+    HostDenied(String),
     InvalidRange(BoxError),
     Changed(String),
     Other(String),
@@ -389,6 +398,7 @@ impl HudiReadSink {
             HUDI_IO_OK => {}
             HUDI_IO_NOT_FOUND => return Err(IoFailure::NotFound(message())),
             HUDI_IO_DENIED => return Err(IoFailure::Denied(message())),
+            HUDI_IO_HOST_DENIED => return Err(IoFailure::HostDenied(message())),
             HUDI_IO_CHANGED => return Err(IoFailure::Changed(message())),
             _ => return Err(IoFailure::Other(message())),
         }
@@ -689,6 +699,15 @@ fn to_object_store_error(location: &Path, failure: IoFailure) -> object_store::E
         IoFailure::Denied(message) => object_store::Error::Generic {
             store: STORE_NAME,
             source: Box::new(AccessDenied(format!("{location}: {message}"))),
+        },
+        // A host denial is an *authorization* failure but NOT the remote
+        // credential failure the open-table fallback exists to absorb. Mapped to
+        // a plain Generic error (not `AccessDenied`) so `is_engine_access_denied`
+        // stays false and the native-I/O fallback is never invoked: bypassing it
+        // would run the read through a file system the host explicitly disabled.
+        IoFailure::HostDenied(message) => object_store::Error::Generic {
+            store: STORE_NAME,
+            source: format!("{location}: {message}").into(),
         },
         IoFailure::InvalidRange(source) => object_store::Error::Generic {
             store: STORE_NAME,

@@ -31,8 +31,15 @@ static void SetError(HudiReadSink *sink, const string &message) {
 // 412 for its If-Match, a 416 past its size, or httpfs's own version checks,
 // which report no status of their own. Server errors and timeouts stay errors.
 static int FailureStatus(const ErrorData &error) {
-	if (error.Type() == ExceptionType::PERMISSION) {
-		return HUDI_IO_DENIED;
+	// A DuckDB file system disabled by the embedding application raises a
+	// PermissionException with no HTTP status code: a *host* denial (a local
+	// file-system policy), not a remote credential failure. Mapped to
+	// HUDI_IO_HOST_DENIED so it never triggers the hudi-rs native I/O fallback,
+	// which would bypass the host's policy. A remote 401/403 carries a
+	// status_code and is handled by the status-code branch below.
+	if (error.Type() == ExceptionType::PERMISSION &&
+	    error.ExtraInfo().find("status_code") == error.ExtraInfo().end()) {
+		return HUDI_IO_HOST_DENIED;
 	}
 	auto &message = error.RawMessage();
 	if (StringUtil::Contains(message, "the remote file has changed") ||

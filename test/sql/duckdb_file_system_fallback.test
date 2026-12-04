@@ -1,5 +1,5 @@
 # name: test/sql/duckdb_file_system_fallback.test
-# description: a table DuckDB's file system fails to read is read through the kernel's own I/O
+# description: a table DuckDB's file system is denied to read by host policy is not bypassed by the kernel's own I/O
 # group: [hudi]
 
 require hudi
@@ -14,35 +14,23 @@ require skip_reload
 statement ok
 SET hudi_duckdb_file_system_local = true;
 
-# DuckDB raises a PermissionException for a disabled file system, which counts
-# as an authorization failure and sends the open to the kernel's own I/O.
+# DuckDB raises a PermissionException for a disabled file system. That is a
+# *host* denial (an embedding-application file-system policy), not a remote
+# credential failure, so it must not fall through to the kernel's own I/O:
+# doing so would bypass the policy the host just set.
 statement ok
 SET disabled_filesystems = 'LocalFileSystem';
 
-query II
-SELECT count(*), sum("intField") FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/cow_v6_nonpartitioned');
-----
-4	120000
-
-query III
-SELECT duckdb_file_system, opens, hits FROM hudi_table_cache();
-----
-false	1	0
-
-# The kept table goes on reading through the kernel.
-query II
-SELECT count(*), sum("intField") FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/cow_v6_nonpartitioned');
-----
-4	120000
-
-query III
-SELECT duckdb_file_system, opens, hits FROM hudi_table_cache();
-----
-false	1	1
-
-# When the kernel's own I/O fails too, DuckDB's error is reported first and
-# the kernel's after it.
+# The open is denied by the host policy and fails with a clear error; it does
+# not silently succeed through the kernel's native I/O.
 statement error
-SELECT * FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/no_such_table');
+SELECT count(*), sum("intField") FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/cow_v6_nonpartitioned');
 ----
-<REGEX>:.*failed to open Hudi table at .*no_such_table: .*File system LocalFileSystem has been disabled by configuration.*; opening it again with hudi-rs's own I/O also failed: Storage error: Object at location .*no_such_table/\.hoodie/hoodie\.properties not found.*
+<REGEX>:.*LocalFileSystem has been disabled.*
+
+# The host policy applies equally to any file:// table read; each is a hard
+# error, never a native-I/O fallback success.
+statement error
+SELECT count(*) FROM read_hudi('file://{WORKING_DIRECTORY}/test/fixture/no_such_table');
+----
+<REGEX>:.*LocalFileSystem has been disabled.*
