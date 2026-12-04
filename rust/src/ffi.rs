@@ -292,6 +292,30 @@ fn batches_reader(
 /// 2: `hudi_stats` (per file column statistics). Writes an `ArrowArrayStream`
 /// into `out`; its schema is the function's result schema even when there are
 /// no rows.
+/// The result schema of a metadata function (0: hudi_mdt, 1: hudi_commits,
+/// 2: hudi_stats) as a zero-row stream: the columns are the function's result
+/// columns and no data is read. The C++ bind uses this so a schema-only query
+/// (e.g. `DESCRIBE hudi_stats(...)`) does not pay the function's data cost.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_metadata_schema(
+    table: *const HudiTable,
+    kind: i32,
+    out: *mut std::ffi::c_void,
+) -> i32 {
+    guarded(|| {
+        let table = table
+            .as_ref()
+            .ok_or("hudi_table_metadata_schema: table is null")?;
+        if out.is_null() {
+            return Err("hudi_table_metadata_schema: out is null".into());
+        }
+        let schema = Arc::new(kernel::metadata_schema(&table.opened.table, kind)?);
+        let batch = RecordBatch::new_empty(Arc::clone(&schema));
+        export_stream(out, batches_reader(vec![batch], Arc::clone(&schema)));
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_metadata_stream(
     table: *const HudiTable,

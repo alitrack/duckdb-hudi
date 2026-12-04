@@ -982,7 +982,6 @@ pub fn table_metadata(uri: &str, table: &Table) -> Result<(String, Vec<String>),
 /// Errors cleanly when the table has no metadata table enabled.
 pub fn mdt_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
     use arrow::array::{Array, BooleanArray, Int64Array, MapArray, StringArray};
-    use arrow::datatypes::DataType;
 
     runtime().block_on(async {
         if !table.is_metadata_table_enabled() {
@@ -1039,12 +1038,7 @@ pub fn mdt_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
             }
         }
 
-        let schema = Schema::new(vec![
-            Field::new("partition_path", DataType::Utf8, false),
-            Field::new("file_name", DataType::Utf8, false),
-            Field::new("size", DataType::Int64, false),
-            Field::new("is_deleted", DataType::Boolean, false),
-        ]);
+        let schema = mdt_schema();
         let cols: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(StringArray::from(partition_path)),
             Arc::new(StringArray::from(file_name)),
@@ -1057,12 +1051,44 @@ pub fn mdt_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
     })
 }
 
+/// The result schema of `hudi_mdt`: one row per file in the table's files
+/// metadata table.
+fn mdt_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("partition_path", DataType::Utf8, false),
+        Field::new("file_name", DataType::Utf8, false),
+        Field::new("size", DataType::Int64, false),
+        Field::new("is_deleted", DataType::Boolean, false),
+    ])
+}
+
+/// The result schema of `hudi_commits`: one row per completed commit.
+fn commits_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("timestamp", DataType::Utf8, false),
+        Field::new("action", DataType::Utf8, false),
+        Field::new("completion", DataType::Utf8, true),
+        Field::new("epoch_millis", DataType::Int64, false),
+    ])
+}
+
+/// The result schema of `hudi_stats`: one row per (data file, column).
+fn stats_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("file", DataType::Utf8, false),
+        Field::new("column", DataType::Utf8, false),
+        Field::new("data_type", DataType::Utf8, false),
+        Field::new("min_value", DataType::Utf8, true),
+        Field::new("max_value", DataType::Utf8, true),
+        Field::new("num_rows", DataType::Int64, false),
+    ])
+}
+
 /// `hudi_commits(uri)`: the table's commit timeline as rows (one per completed
 /// commit): `timestamp`, `action` (commit/deltacommit/replacecommit/…),
 /// `completion` (v8+ completion instant, NULL otherwise), `epoch_millis`.
 pub fn commits_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
     use arrow::array::{Int64Array, StringArray};
-    use arrow::datatypes::DataType;
 
     let commits = table.get_timeline().completed_commits.clone();
 
@@ -1077,12 +1103,7 @@ pub fn commits_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
         .collect();
     let epoch: Vec<i64> = commits.iter().map(|c| c.epoch_millis).collect();
 
-    let schema = Schema::new(vec![
-        Field::new("timestamp", DataType::Utf8, false),
-        Field::new("action", DataType::Utf8, false),
-        Field::new("completion", DataType::Utf8, true),
-        Field::new("epoch_millis", DataType::Int64, false),
-    ]);
+    let schema = commits_schema();
     let cols: Vec<arrow::array::ArrayRef> = vec![
         Arc::new(StringArray::from(ts)),
         Arc::new(StringArray::from(action)),
@@ -1241,15 +1262,7 @@ pub fn stats_batches(opened: &OpenedTable) -> Result<Vec<RecordBatch>, String> {
         }
 
         use arrow::array::{Int64Array, StringArray};
-        use arrow::datatypes::DataType;
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("file", DataType::Utf8, false),
-            Field::new("column", DataType::Utf8, false),
-            Field::new("data_type", DataType::Utf8, false),
-            Field::new("min_value", DataType::Utf8, true),
-            Field::new("max_value", DataType::Utf8, true),
-            Field::new("num_rows", DataType::Int64, false),
-        ]));
+        let schema = Arc::new(stats_schema());
         let cols: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(StringArray::from(
                 rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
@@ -1276,6 +1289,24 @@ pub fn stats_batches(opened: &OpenedTable) -> Result<Vec<RecordBatch>, String> {
     })
 }
 
+
+/// The result schema of a metadata function: a zero-row batch. Used by the
+/// C++ bind to learn the columns without reading any of the function's data
+/// (e.g. a `DESCRIBE` must not pay the cost of reading every base file's
+/// footer). For `kind == 0` (hudi_mdt) an error is returned when the table has
+/// no metadata table, so the function fails the way it always did at bind.
+pub fn metadata_schema(table: &Table, kind: i32) -> Result<Schema, String> {
+    match kind {
+        0 if !table.is_metadata_table_enabled() => Err(
+            "hudi_mdt: table has no metadata table enabled (hoodie.metadata.enable=false or absent)"
+                .into(),
+        ),
+        0 => Ok(mdt_schema()),
+        1 => Ok(commits_schema()),
+        2 => Ok(stats_schema()),
+        other => Err(format!("unknown metadata kind {other}")),
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

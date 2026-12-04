@@ -86,6 +86,8 @@ struct HudiMetadataBindData : public TableFunctionData {
 		return false;
 	}
 
+	// The data stream of the function, opened on the first scan (never at
+	// bind, which takes only the zero-row schema stream above).
 	unique_ptr<ArrowArrayStreamWrapper> TakeStream() {
 		lock_guard<mutex> guard(lock);
 		if (pending_stream) {
@@ -129,16 +131,23 @@ static unique_ptr<FunctionData> HudiMetadataBind(ClientContext &context, TableFu
 	}
 	result->table = make_shared_ptr<HudiTableHandle>(table);
 
-	auto stream = result->OpenStream();
+	// Learn the result columns from the zero-row schema stream: no data of the
+	// function is read at bind, so a schema-only query (DESCRIBE, LIMIT 0) does
+	// not pay the cost of opening every base file. The rows are produced by the
+	// stream TakeStream hands to the first scan.
+	auto schema_stream = make_uniq<ArrowArrayStreamWrapper>();
+	if (hudi_table_metadata_schema(result->table->ptr, result->kind,
+	                               &schema_stream->arrow_array_stream) != 0) {
+		ThrowHudiError(result->function_name);
+	}
 	ArrowSchemaWrapper schema;
-	stream->GetSchema(schema);
+	schema_stream->GetSchema(schema);
 	ArrowTableFunction::PopulateArrowTableSchema(context, result->arrow_table, schema.arrow_schema);
 	for (auto &name : result->arrow_table.GetNames()) {
 		names.emplace_back(name);
 	}
 	return_types = result->arrow_table.GetTypes();
 	result->types = return_types;
-	result->pending_stream = std::move(stream);
 	return std::move(result);
 }
 

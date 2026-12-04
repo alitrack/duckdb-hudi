@@ -105,6 +105,10 @@ void hudi_string_free(char *s);
 // kind 0: hudi_mdt; 1: hudi_commits; 2: hudi_stats. Writes a stream whose
 // schema is the function's result schema even when there are no rows.
 int hudi_table_metadata_stream(const HudiTable *table, int kind, struct ArrowArrayStream *out);
+// The result schema of a metadata function as a zero-row stream: the columns
+// are the function's result columns and no data is read. `kind` is the same
+// 0/1/2 as hudi_table_metadata_stream.
+int hudi_table_metadata_schema(const HudiTable *table, int kind, struct ArrowArrayStream *out);
 
 int hudi_plan_create(const HudiTable *table, const HudiReadArgs *args, const HudiFilter *filters, size_t n_filters,
                      HudiPlan **out);
