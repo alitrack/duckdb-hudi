@@ -470,6 +470,10 @@ static void HudiScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	idx_t approved = 0;
 	SelectionVector sel;
 	while (approved == 0) {
+		// A killed query must not keep opening slices and doing their I/O
+		// while every batch is filtered out; DuckDB's own scan checks the same
+		// way, at duckdb/src/function/table/table_scan.cpp.
+		context.InterruptCheck();
 		if (!local_state.reader.IsOpen() && !OpenNextSlice(global_state, local_state)) {
 			return;
 		}
