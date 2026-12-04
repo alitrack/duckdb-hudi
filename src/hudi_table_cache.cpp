@@ -6,6 +6,7 @@
 #include "duckdb/main/client_context.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace duckdb {
 
@@ -226,8 +227,36 @@ void HudiTableCache::QueryEnd(ClientContext &context) {
 
 // Spellings of one location that hudi-rs opens as the same table share a key:
 // with or without a trailing `/`, and `file://` before an absolute local path.
+// A `file://` URI's path is percent-decoded so the key names the path the
+// kernel actually opens: it resolves the URI to real bytes before opening, so
+// the key must use the same spelling. Without this, a directory named
+// literally `a%20b` (read by its local path) and one named `a b` (whose URI
+// spells it `a%20b`) collide on one key and share a snapshot; the key then
+// returned another table's rows.
+static bool IsHexDigit(char c) {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static string DecodeUriPath(const string &path) {
+	string out;
+	out.reserve(path.size());
+	for (size_t i = 0; i < path.size(); i++) {
+		if (path[i] == '%' && i + 2 < path.size() && IsHexDigit(path[i + 1]) && IsHexDigit(path[i + 2])) {
+			char hex[3] = {path[i + 1], path[i + 2], 0};
+			out += static_cast<char>(strtol(hex, nullptr, 16));
+			i += 2;
+		} else {
+			out += path[i];
+		}
+	}
+	return out;
+}
+
 static string KeyUri(const string &uri) {
 	auto result = StringUtil::StartsWith(uri, "file:///") ? uri.substr(7) : uri;
+	if (StringUtil::StartsWith(uri, "file:///")) {
+		result = DecodeUriPath(result);
+	}
 	while (result.size() > 1 && result.back() == '/') {
 		result.pop_back();
 	}

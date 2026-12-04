@@ -55,6 +55,8 @@ jobs:
 
       - name: Table cache freshness (commit between two queries of a session)
         run: scripts/table_cache_freshness.sh build/release/duckdb
+      - name: URI spelling table cache (a path and a file URI that spell the same string)
+        run: scripts/uri_spelling_cache.sh build/release/duckdb
 
       - uses: actions/setup-python@v5
         with:
