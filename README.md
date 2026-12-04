@@ -38,10 +38,15 @@ SELECT * FROM hudi_scan('/path/to/v9table',
 -- A lone `start` reads the changes from `start` up to the latest commit.
 SELECT * FROM hudi_scan('/path/to/table', start => '20250117083125837');
 
--- Cloud / storage credentials and reader tuning, passed through to the kernel:
---   hudi_option => 'k=v; k2=v2'
+-- Cloud / storage credentials and reader tuning, passed through to the kernel.
+-- No hudi_option: the kernel's standard credential chain (env, profile, instance
+-- metadata) signs the read, so a first cloud read needs no keys at all:
+SELECT * FROM hudi_scan('s3://bucket/table');
+-- Explicit keys use the kernel's object-store names (aws_region,
+-- aws_access_key_id, aws_secret_access_key, ...), not Hudi's hoodie.* config keys,
+-- which the kernel treats as reader tuning and never passes to the store:
 SELECT * FROM hudi_scan('s3://bucket/table',
-    hudi_option => 'hoodie.aws.region=us-west-2; hoodie.s3.access_key_id=AK…; hoodie.s3.secret_access_key=***');
+    hudi_option => 'aws_region=us-west-2; aws_access_key_id=AKIA…; aws_secret_access_key=***');
 ```
 
 `read_hudi` is an alias of `hudi_scan`, with the same parameters.
@@ -259,7 +264,10 @@ stopped; with the cache on, it is kept for a later read with the same filters.
 Verified end-to-end on DuckDB 2.0.1 (unsigned, `LOAD`) against the hudi-rs
 sample tables:
 
-- **Storage formats**: Parquet, Avro, and Lance base files.
+- **Storage formats**: Parquet base files (the in-repo fixtures); HFile metadata-table
+  files (the v9 metadata-table fixture); Lance base files (the kernel's reader supports
+  them; no in-repo fixture exercises that path in CI).
+
 - **Table types**: Copy-on-Write and Merge-on-Read (real base+log merge).
 - **Layouts**: partitioned (hivestyle / time-based / non-hivestyle) and
   non-partitioned, v6/v8/v9.
@@ -327,9 +335,9 @@ kernel's, not a second implementation. One row per (data file, column):
 
 ```sql
 -- Per-file column stats: the index Hudi uses to skip whole files.
-SELECT file, column, data_type, min_value, max_value, num_rows
+SELECT file, "column", data_type, min_value, max_value, num_rows
 FROM hudi_stats('/path/to/table')
-WHERE column = 'txn_date';
+WHERE "column" = 'txn_date';
 ```
 
 The min/max are rendered as strings (via Arrow's display) so the column stays

@@ -36,8 +36,14 @@ static vector<HudiFilter> ToFfiFilters(const vector<HudiFilterSpec> &filters, ve
 	values.clear();
 	values.reserve(filters.size());
 	for (auto &filter : filters) {
+		if (filter.column.find('\0') != string::npos || filter.op.find('\0') != string::npos) {
+			throw BinderException("hudi_scan: a filter column or operator must not contain a NUL character (it is read as a C string)");
+		}
 		values.emplace_back();
 		for (auto &value : filter.values) {
+			if (value.find('\0') != string::npos) {
+				throw BinderException("hudi_scan: a filter value must not contain a NUL character (it is read as a C string)");
+			}
 			values.back().push_back(value.c_str());
 		}
 		HudiFilter ffi {};
@@ -171,6 +177,17 @@ static bool NamedParameter(const TableFunctionBindInput &input, const string &na
 	return true;
 }
 
+// A string that crosses the C-ABI FFI is read on the Rust side up to its first
+// NUL, so an embedded NUL in a DuckDB string is silently truncated: a time
+// parameter could still name a real instant and return the wrong rows, and a
+// path could open a different table. Reject NUL at bind, before the table opens
+// or a plan starts, naming the parameter.
+static void RejectEmbeddedNul(const string &value, const string &fn, const char *param) {
+	if (value.find('\0') != string::npos) {
+		throw BinderException("%s: `%s` must not contain a NUL character (it is read as a C string)", fn.c_str(), param);
+	}
+}
+
 // Opens the table of `bind` and reads its schema.
 static void OpenTable(ClientContext &context, HudiScanBindData &bind) {
 	bind.table = HudiTableCache::Get(context, bind.uri, bind.hudi_options);
@@ -197,10 +214,18 @@ static unique_ptr<FunctionData> HudiScanBind(ClientContext &context, TableFuncti
 		throw BinderException("hudi_scan: the table path (uri) is required");
 	}
 	result->uri = HudiResolveUri(context, result->uri);
+	auto fn_name = input.table_function.GetName().GetIdentifierName();
+	RejectEmbeddedNul(result->uri, fn_name, "table path");
 	result->has_as_of = NamedParameter(input, "as_of", result->as_of);
+
 	result->has_start = NamedParameter(input, "start", result->start);
 	result->has_end = NamedParameter(input, "end", result->end);
 	NamedParameter(input, "hudi_option", result->hudi_options);
+	if (result->has_as_of) { RejectEmbeddedNul(result->as_of, fn_name, "as_of"); }
+	if (result->has_start) { RejectEmbeddedNul(result->start, fn_name, "start"); }
+	if (result->has_end) { RejectEmbeddedNul(result->end, fn_name, "end"); }
+	RejectEmbeddedNul(result->hudi_options, fn_name, "hudi_option");
+
 	if (result->has_as_of && (result->has_start || result->has_end)) {
 		throw BinderException(
 		    "hudi_scan: `as_of` (time-travel snapshot) and `start`/`end` (incremental) are mutually exclusive");

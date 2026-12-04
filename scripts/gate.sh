@@ -55,6 +55,25 @@ MDTFIX="$(canon "$MDTFIX")"
 [ -f "$EXT" ] || { echo "FATAL: extension not found: $EXT" >&2; exit 2; }
 [ -f "$FIX/.hoodie/hoodie.properties" ] || { echo "FATAL: fixture not found: $FIX" >&2; exit 2; }
 
+command -v "$DB" >/dev/null 2>&1 || {
+	echo "FATAL: duckdb CLI not found: $DB (pass the built build/release/duckdb, or a matching version on PATH)" >&2;
+	exit 2;
+}
+ver="$("$DB" -version 2>&1 | head -1)" || {
+	echo "FATAL: duckdb CLI $DB failed to run (missing? wrong architecture?): $ver" >&2;
+	exit 2;
+}
+echo "  CLI: $DB (version $ver)"
+# A LOAD precheck: a binary that does not match the extension build fails here with its
+# real error instead of 39 empty-value assertion failures.
+loadout="$("$DB" -unsigned -c "LOAD '$EXT'; SELECT 1;" 2>&1 )" || {
+	echo "FATAL: the extension could not be loaded into $DB:" >&2
+	echo "  load output:"
+	echo $loadout | sed "s/^/    /" >&2
+	exit 2;
+}
+
+
 # The COW fixture's two commits (first, latest) — commit timestamps used to
 # exercise time-travel and the incremental window.
 C1="20240418173550988"

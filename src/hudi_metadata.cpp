@@ -10,6 +10,18 @@
 
 namespace duckdb {
 
+// A string that crosses the C-ABI FFI is read on the Rust side up to its first
+// NUL, so an embedded NUL in a DuckDB string is silently truncated: a time
+// parameter could still name a real instant and return the wrong rows, and a
+// path could open a different table. Reject NUL at bind, before the table opens
+// or a plan starts, naming the parameter.
+static void RejectEmbeddedNul(const string &value, const string &fn, const char *param) {
+	if (value.find('\0') != string::npos) {
+		throw BinderException("%s: `%s` must not contain a NUL character (it is read as a C string)", fn.c_str(), param);
+	}
+}
+
+
 //===--------------------------------------------------------------------===//
 // hudi_info(uri) / hudi_files(uri)
 //===--------------------------------------------------------------------===//
@@ -18,6 +30,7 @@ namespace duckdb {
 // listing over many tables reports each one.
 static string Describe(ClientContext &context, const string &uri_p, int kind) {
 	auto uri = HudiResolveUri(context, uri_p);
+	RejectEmbeddedNul(uri, "hudi_info", "table path");
 	HudiTable *table = nullptr;
 	if (hudi_table_open(uri.c_str(), nullptr, &table) != 0) {
 		return "Error: " + HudiLastError();
@@ -125,6 +138,7 @@ static unique_ptr<FunctionData> HudiMetadataBind(ClientContext &context, TableFu
 		throw BinderException("%s: the table path (uri) is required", result->function_name);
 	}
 	result->uri = HudiResolveUri(context, result->uri);
+	RejectEmbeddedNul(result->uri, result->function_name, "table path");
 	HudiTable *table = nullptr;
 	if (hudi_table_open(result->uri.c_str(), nullptr, &table) != 0) {
 		ThrowHudiError(result->function_name);
