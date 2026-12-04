@@ -1,0 +1,80 @@
+# name: test/sql/case_dup.test
+# description: Columns differing only in case project and filter by their original names
+# group: [hudi]
+
+require hudi
+
+# The table's schema carries X and x (identical up to case), with the constant
+# values 'upper' and 'lower' respectively. DuckDB names the second column x_1
+# after deduplication; a bare x still binds to X. The extension must reach the
+# original field name (x, not x_1) for every kernel lookup, so x_1 projects,
+# filters, and bounds as its own column, and a full row keeps both values.
+
+query II
+SELECT X, count(*) FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned') GROUP BY X;
+----
+upper	4
+
+# A bare x resolves to X (DuckDB case-insensitive), so it reads the X values.
+query II
+SELECT x, count(*) FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned') GROUP BY x;
+----
+upper	4
+
+# The deduplicated name resolves to the original column.
+query II
+SELECT x_1, count(*) FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned') GROUP BY x_1;
+----
+lower	4
+
+# A projection mixing the two case-differing columns.
+query II
+SELECT X, x_1 FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned') ORDER BY id LIMIT 1;
+----
+upper	lower
+
+# Filtering through the deduplicated name must read the real column, not fail.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned') WHERE x_1 = 'lower';
+----
+4
+
+# ... and a non-matching value yields zero.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned') WHERE x_1 = 'upper';
+----
+0
+
+# An IN filter on the deduplicated name.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned') WHERE x_1 IN ('lower');
+----
+4
+
+# Both columns in one predicate: every row satisfies both.
+query III
+SELECT X, x_1, count(*) FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned')
+WHERE X = 'upper' AND x_1 = 'lower' GROUP BY X, x_1;
+----
+upper	lower	4
+
+# A full row keeps both values (checked as a whole-row scan).
+query II
+SELECT X, x_1 FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned') ORDER BY id LIMIT 4;
+----
+upper	lower
+upper	lower
+upper	lower
+upper	lower
+
+# A count with no projected column still works.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_casedup_nonpartitioned');
+----
+4
+
+# A non-case-duplicate table still reads as before.
+query I
+SELECT count(*) FROM read_hudi('test/fixture/cow_v6_nonpartitioned');
+----
+4

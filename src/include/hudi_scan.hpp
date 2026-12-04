@@ -36,7 +36,13 @@ struct HudiScanBindData : public TableFunctionData {
 
 	shared_ptr<HudiTableEntry> table;
 	ArrowTableSchema arrow_table;
+	// The column names as DuckDB deduplicated them: what the query and
+// the result schema see. A pair differing only in case is renamed to
+// `x_1`, which is not the name the table's schema carries.
 	vector<string> names;
+	// The original Arrow field names, one per column: what the kernel
+// looks a column up by, so a case duplicate still resolves.
+	vector<string> raw_names;
 	vector<LogicalType> types;
 
 	// The predicates pushdown_complex_filter translated. The plan prunes with

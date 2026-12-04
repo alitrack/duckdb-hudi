@@ -296,7 +296,7 @@ void HudiPushdownComplexFilter(ClientContext &context, LogicalGet &get, Function
 		return;
 	}
 	auto &bind = bind_data_p->Cast<HudiScanBindData>();
-	FilterTranslator translator(get, bind.names, bind.types);
+	FilterTranslator translator(get, bind.raw_names, bind.types);
 	vector<HudiFilterSpec> translated;
 	for (auto &filter : filters) {
 		translator.Translate(*filter, translated);

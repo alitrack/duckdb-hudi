@@ -200,6 +200,13 @@ static void OpenTable(ClientContext &context, HudiScanBindData &bind) {
 	}
 	ArrowTableFunction::PopulateArrowTableSchema(context, bind.arrow_table, schema.arrow_schema);
 	bind.names = bind.arrow_table.GetNames();
+	// The original field names, before DeduplicateColumns renamed a case
+	// duplicate: the kernel keeps them, so every kernel column lookup
+	// (projection, filter, statistics) must use these, not bind.names.
+	for (idx_t i = 0; i < (idx_t)schema.arrow_schema.n_children; i++) {
+		const char *name = schema.arrow_schema.children[i]->name;
+		bind.raw_names.push_back(name ? name : "");
+	}
 	bind.types = bind.arrow_table.GetTypes();
 }
 
@@ -334,7 +341,7 @@ static unique_ptr<GlobalTableFunctionState> HudiScanInitGlobal(ClientContext &co
 		if (entry == stream_index.end()) {
 			entry = stream_index.emplace(column_id, result->stream_columns.size()).first;
 			result->stream_column_ids.push_back(column_id);
-			result->stream_columns.push_back(bind.names[column_id]);
+			result->stream_columns.push_back(bind.raw_names[column_id]);
 			result->stream_types.push_back(bind.types[column_id]);
 		}
 		return entry->second;
@@ -364,7 +371,7 @@ static unique_ptr<GlobalTableFunctionState> HudiScanInitGlobal(ClientContext &co
 		// the cheapest column, the narrowest fixed-width one.
 		auto column_id = NarrowestColumn(bind.types);
 		result->stream_column_ids.push_back(column_id);
-		result->stream_columns.push_back(bind.names[column_id]);
+		result->stream_columns.push_back(bind.raw_names[column_id]);
 		result->stream_types.push_back(bind.types[column_id]);
 	}
 	return std::move(result);
@@ -587,7 +594,7 @@ static unique_ptr<BaseStatistics> HudiScanStatistics(ClientContext &context, con
 	auto plan = bind.EnsureBoundedPlan();
 	HudiColumnRange range {};
 	int found = 0;
-	if (hudi_plan_column_range(plan->ptr, bind.names[column_index].c_str(), &range, &found) != 0) {
+	if (hudi_plan_column_range(plan->ptr, bind.raw_names[column_index].c_str(), &range, &found) != 0) {
 		ThrowHudiError("read_hudi");
 	}
 	if (!found) {
