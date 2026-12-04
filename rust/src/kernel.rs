@@ -1277,7 +1277,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             arrow_cast::display::array_value_to_string(&arr, 0).unwrap(),
-            "226.00"
+            "22.60" // 2260 unscaled at scale 2
         );
     }
 
