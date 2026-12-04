@@ -1161,11 +1161,13 @@ fn footer_stats_rows(
 /// min/max from the parquet footer, exactly the statistics the kernel's file
 /// pruner consults. Files without a parquet base (log-only slices, HFile/Lance
 /// base files) are skipped.
-pub fn stats_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
+pub fn stats_batches(opened: &OpenedTable) -> Result<Vec<RecordBatch>, String> {
     runtime().block_on(async {
         use hudi::storage::Storage;
+        use parquet::arrow::async_reader::ParquetObjectReader;
         use parquet::file::metadata::ParquetMetaDataReader;
 
+        let table = &opened.table;
         let schema = table
             .get_schema()
             .await
@@ -1174,11 +1176,6 @@ pub fn stats_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
             .get_file_slices(&ReadOptions::new())
             .await
             .map_err(|e| format!("failed to list file slices: {e}"))?;
-        let storage = Storage::new(
-            Arc::new(table.storage_options()),
-            Arc::clone(&table.hudi_configs),
-        )
-        .map_err(|e| format!("failed to open storage: {e}"))?;
 
         let mut rows: Vec<StatsRow> = Vec::new();
         for fs in &slices {
@@ -1194,15 +1191,50 @@ pub fn stats_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
             let Some(rel) = rel else {
                 continue;
             };
-            let bytes = storage
-                .get_file_data(&rel)
-                .await
-                .map_err(|e| format!("failed to read {rel}: {e}"))?;
-            let mut src = FooterSource { bytes };
-            let meta = ParquetMetaDataReader::new()
-                .load_via_suffix_and_finish(&mut src)
-                .await
-                .map_err(|e| format!("failed to read parquet footer {rel}: {e}"))?;
+
+            // Read only the parquet footer, the same way the file pruner reads
+            // it, instead of the whole file: a stats query (or a DESCRIBE of
+            // hudi_stats) otherwise pays the size of every base file on the
+            // critical path before it can return its rows. A file with no
+            // resolvable size, or a table with no buildable object store, falls
+            // back to a whole-file read.
+            let meta: Arc<ParquetMetaData> = match &opened.footer_store {
+                Some(store) if base.file_metadata.as_ref().map_or(false, |m| m.size > 0) => {
+                    let size = base.file_metadata.as_ref().unwrap().size;
+                    let url = join_url_segments(&table.base_url(), &[rel.as_str()])
+                        .map_err(|e| format!("no base file url: {e}"))?;
+                    let path = ObjectPath::from_url_path(url.path())
+                        .ok()
+                        .ok_or_else(|| format!("no object path for {rel}"))?;
+                    let mut reader = ParquetObjectReader::new(Arc::clone(store), path)
+                        .with_file_size(size)
+                        .with_footer_size_hint(FOOTER_READ_SIZE);
+                    reader
+                        .get_metadata(None)
+                        .await
+                        .map_err(|e| format!("failed to read parquet footer {rel}: {e}"))
+                }
+                _ => {
+                    // No object-store footer reader for this table (e.g. the
+                    // store could not be built here): fall back to reading the
+                    // file through hudi-rs's storage.
+                    let storage = Storage::new(
+                        Arc::new(table.storage_options()),
+                        Arc::clone(&table.hudi_configs),
+                    )
+                    .map_err(|e| format!("failed to open storage: {e}"))?;
+                    let bytes = storage
+                        .get_file_data(&rel)
+                        .await
+                        .map_err(|e| format!("failed to read {rel}: {e}"))?;
+                    let mut src = FooterSource { bytes };
+                    let meta = ParquetMetaDataReader::new()
+                        .load_via_suffix_and_finish(&mut src)
+                        .await
+                        .map_err(|e| format!("failed to read parquet footer {rel}: {e}"))?;
+                    Ok(Arc::new(meta))
+                }
+            }?;
             let container =
                 hudi::statistics::StatisticsContainer::from_parquet_metadata(&meta, &schema);
             rows.extend(footer_stats_rows(&rel, &container));
@@ -1243,6 +1275,7 @@ pub fn stats_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
             .map_err(|e| format!("failed to build hudi_stats batch: {e}"))
     })
 }
+
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1829,7 +1862,7 @@ pub(crate) mod tests {
         assert_eq!(files.len(), 1);
         let commits = commits_batches(&cow.table).expect("commits");
         assert_eq!(total_rows(&commits), 2);
-        let stats = stats_batches(&cow.table).expect("stats");
+        let stats = stats_batches(&cow).expect("stats");
         assert_eq!(total_rows(&stats), 16);
         assert!(mdt_batches(&cow.table)
             .unwrap_err()

@@ -308,7 +308,7 @@ pub unsafe extern "C" fn hudi_table_metadata_stream(
         let batches = match kind {
             0 => kernel::mdt_batches(&table.opened.table)?,
             1 => kernel::commits_batches(&table.opened.table)?,
-            2 => kernel::stats_batches(&table.opened.table)?,
+            2 => kernel::stats_batches(&table.opened)?,
             other => return Err(format!("hudi_table_metadata_stream: unknown kind {other}")),
         };
         let schema = batches
