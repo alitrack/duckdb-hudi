@@ -21,7 +21,7 @@ hudi = { git = "https://github.com/apache/hudi-rs", rev = "5d46686e5479ed5f5a986
 # `StatisticsContainer::from_parquet_metadata`.
 parquet = { version = "59", features = ["async"] }
 arrow = { version = "59", features = ["ffi"] }
-arrow-cast = "59"
+arrow-cast = { version = "59", features = ["prettyprint"] }
 async-trait = "0.1"
 bytes = "1"
 futures = "0.3"

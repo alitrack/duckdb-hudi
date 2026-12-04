@@ -1247,7 +1247,9 @@ pub fn stats_batches(table: &Table) -> Result<Vec<RecordBatch>, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use arrow::array::{Array, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray};
+    use arrow::array::{
+        Array, Decimal128Array, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray,
+    };
     use futures::StreamExt;
 
     /// An in-repo fixture's absolute path; the kernel rejects a `..` segment.
@@ -1263,6 +1265,20 @@ pub(crate) mod tests {
 
     fn total_rows(batches: &[RecordBatch]) -> u64 {
         batches.iter().map(|b| b.num_rows() as u64).sum()
+    }
+
+    #[test]
+    fn decimal_stats_value_renders_with_scale() {
+        // `hudi_stats` renders min/max through arrow's display. Without the
+        // `prettyprint` feature, Decimal128 arrays print the raw unscaled
+        // i128 instead of the decimal (issue #27).
+        let arr = Decimal128Array::from(vec![Some(2260_i128)])
+            .with_precision_and_scale(15, 2)
+            .unwrap();
+        assert_eq!(
+            arrow_cast::display::array_value_to_string(&arr, 0).unwrap(),
+            "226.00"
+        );
     }
 
     #[test]
