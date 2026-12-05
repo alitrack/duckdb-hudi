@@ -813,7 +813,20 @@ fn footer_column_range(
             continue;
         }
         let stats = row_group.column(index).statistics()?;
-        null_count = null_count.zip(stats.null_count_opt()).map(|(a, b)| a + b);
+        // A corrupt footer can claim more nulls than the row group has rows,
+        // and summing unchecked could wrap a huge pair back to zero — which
+        // the C++ side would then report to the optimizer as "no nulls".
+        // Either corruption makes the whole range unknown; a group with no
+        // null count at all (optional in third-party writers) leaves the
+        // total unknown too, like the old `zip` semantics.
+        let group_nulls = stats.null_count_opt();
+        match group_nulls {
+            Some(n) if n <= row_group.num_rows() as u64 => {
+                null_count = null_count.and_then(|total| total.checked_add(n));
+            }
+            Some(_) => return None,
+            None => null_count = None,
+        }
         let bounds = match stats {
             Statistics::Int32(s) => s
                 .min_opt()
@@ -822,7 +835,7 @@ fn footer_column_range(
             Statistics::Int64(s) => s.min_opt().zip(s.max_opt()).map(|(a, b)| (*a, *b)),
             _ => return None,
         };
-        let all_null = stats.null_count_opt() == Some(row_group.num_rows() as u64);
+        let all_null = group_nulls == Some(row_group.num_rows() as u64);
         match bounds {
             Some(_) if !stats.min_is_exact() || !stats.max_is_exact() => return None,
             Some((lo, hi)) => {
@@ -2618,6 +2631,68 @@ pub(crate) mod tests {
             default_props(),
         );
         assert_eq!(footer_column_range(&nulls, "k", &DataType::Int32), None);
+    }
+
+    #[test]
+    fn a_corrupt_null_count_makes_the_range_unknown() {
+        use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
+        use parquet::file::statistics::Statistics;
+        let footer = footer_of(
+            &[one_column("k", Arc::new(Int64Array::from(vec![Some(5), None])))],
+            default_props(),
+        );
+        let schema_descr = footer.file_metadata().schema_descr().clone();
+        // Corrupt the footer: the row group keeps its 2 rows but the column
+        // now claims u64::MAX nulls — more nulls than rows, and big enough
+        // that a naive sum wraps to something "harmless".
+        let corrupted = ColumnChunkMetaData::builder(schema_descr.column(0).clone())
+        .set_statistics(Statistics::new::<i64>(
+            Some(5),
+            Some(5),
+            None,
+            Some(u64::MAX),
+            false,
+        ))
+        .build()
+        .unwrap();
+        let rg = RowGroupMetaData::builder(schema_descr.into())
+            .set_column_metadata(vec![corrupted])
+            .set_num_rows(2)
+            .build()
+            .unwrap();
+        let meta = ParquetMetaData::new(footer.file_metadata().clone(), vec![rg]);
+        assert_eq!(footer_column_range(&meta, "k", &DataType::Int64), None);
+    }
+
+    #[test]
+    fn a_group_without_null_counts_leaves_the_total_unknown() {
+        use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
+        use parquet::file::statistics::Statistics;
+        let footer = footer_of(
+            &[one_column("k", Arc::new(Int64Array::from(vec![Some(9), Some(7)])))],
+            default_props(),
+        );
+        let schema_descr = footer.file_metadata().schema_descr().clone();
+        // Third-party writers may omit null counts entirely: the bounds stay
+        // usable but the total must become unknown (FFI -1), never "zero".
+        let stripped = ColumnChunkMetaData::builder(schema_descr.column(0).clone())
+            .set_statistics(Statistics::new::<i64>(Some(9), Some(9), None, None, false))
+            .build()
+            .unwrap();
+        let rg = RowGroupMetaData::builder(schema_descr.into())
+            .set_column_metadata(vec![stripped])
+            .set_num_rows(2)
+            .build()
+            .unwrap();
+        let meta = ParquetMetaData::new(footer.file_metadata().clone(), vec![rg]);
+        assert_eq!(
+            footer_column_range(&meta, "k", &DataType::Int64),
+            Some(ColumnRange {
+                min: 9,
+                max: 9,
+                null_count: None
+            })
+        );
     }
 
     #[test]

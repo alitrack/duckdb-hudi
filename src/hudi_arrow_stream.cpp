@@ -5,6 +5,8 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 
+#include <cstdlib>
+
 namespace duckdb {
 
 string HudiLastError() {
@@ -20,32 +22,134 @@ void ThrowHudiError(const string &what) {
 	throw InvalidInputException("%s: %s", what, message);
 }
 
-string HudiResolveUri(ClientContext &context, const string &uri) {
-	if (uri.find("://") != string::npos) {
-		return uri;
+// Resolve an absolute local path: the longest prefix that exists on disk is
+// canonicalized through the OS (which follows symlinks), so `/d/link/../t`
+// lands next to link's target and not in `/d`; the not-yet-existing tail is
+// handled lexically. The kernel rejects literal `..`, so nothing with a dot
+// segment may reach it.
+static string ResolveAbsolutePath(FileSystem &fs, const string &path) {
+	auto separator = fs.PathSeparator(path);
+	string prefix;
+	string tail;
+	{
+		auto probe = path;
+		while (true) {
+			if (fs.DirectoryExists(probe) || fs.FileExists(probe)) {
+				break;
+			}
+			auto last = probe.rfind(separator);
+			if (last == string::npos || last == 0) {
+				probe.clear();
+				break;
+			}
+			probe = probe.substr(0, last);
+		}
+#if !defined(_WIN32)
+		// POSIX: realpath follows the symlinks of the existing prefix, so a
+		// `..` hop is applied to link's real target. MSVC has no realpath;
+		// Windows (whose registry builds are excluded) falls through to the
+		// lexical handling below until hudi-rs #825 lands.
+		if (!probe.empty()) {
+			char *real = ::realpath(probe.c_str(), nullptr);
+			if (real) {
+				prefix = real;
+				free(real);
+				if (path.size() > probe.size()) {
+					tail = path.substr(probe.size());
+				}
+			}
+		}
+#endif
 	}
+	if (prefix.empty()) {
+		// Nothing along the path exists yet: lexical handling is all we can
+		// do (and the kernel will report the missing table on open).
+		prefix = path;
+	}
+	vector<string> resolved;
+	for (auto &segment : StringUtil::Split(prefix, separator)) {
+		// The real prefix's symlinks are already resolved by realpath; just
+		// drop empty and "." segments (Split keeps the leading empty of an
+		// absolute path).
+		if (!segment.empty() && segment != ".") {
+			resolved.push_back(segment);
+		}
+	}
+	if (!tail.empty()) {
+		for (auto &segment : StringUtil::Split(tail, separator)) {
+			if (segment.empty() || segment == ".") {
+				continue;
+			}
+			if (segment == "..") {
+				if (!resolved.empty()) {
+					resolved.pop_back();
+				}
+				continue;
+			}
+			resolved.push_back(segment);
+		}
+	}
+	string out = StringUtil::StartsWith(prefix, separator) ? separator : string();
+	return out + StringUtil::Join(resolved, separator);
+}
+
+string HudiResolveUri(ClientContext &context, const string &uri) {
 	auto &fs = FileSystem::GetFileSystem(context);
-	auto path = fs.ExpandPath(uri);
+	auto path = uri;
+	if (uri.find("://") != string::npos) {
+		// A `file:///` URI holding dot segments reaches the kernel's own
+		// path normalization, which collapses `..` lexically and can escape
+		// a symlinked directory the wrong way. Resolve the decoded path on
+		// disk and hand back a canonical file URI. Other schemes and
+		// dot-free file URIs are untouched.
+		if (!StringUtil::StartsWith(uri, "file:///")) {
+			return uri;
+		}
+		auto path_part = uri.substr(7);
+		auto has_dot = path_part.find("/../") != string::npos || path_part.find("/./") != string::npos ||
+		               StringUtil::EndsWith(path_part, "/..") || StringUtil::EndsWith(path_part, "/.") ||
+		               path_part == "/.." || path_part == "/.";
+		if (!has_dot) {
+			return uri;
+		}
+		// The kernel reads the decoded path; strip query/fragment (they are
+		// not part of what gets opened) and decode exactly once.
+		auto frag = path_part.find('#');
+		if (frag != string::npos) {
+			path_part = path_part.substr(0, frag);
+		}
+		auto quest = path_part.find('?');
+		if (quest != string::npos) {
+			path_part = path_part.substr(0, quest);
+		}
+		auto resolved = ResolveAbsolutePath(fs, HudiDecodeUriPath(path_part));
+		// Re-encode only the three structural characters so the kernel's
+		// single decode lands on the resolved path. Space and non-ASCII
+		// bytes stay raw, matching how unencoded file URIs behave today.
+		string encoded;
+		encoded.reserve(resolved.size());
+		for (char c : resolved) {
+			switch (c) {
+			case '%':
+				encoded += "%25";
+				break;
+			case '#':
+				encoded += "%23";
+				break;
+			case '?':
+				encoded += "%3F";
+				break;
+			default:
+				encoded += c;
+			}
+		}
+		return "file://" + encoded;
+	}
+	path = fs.ExpandPath(uri);
 	if (!fs.IsPathAbsolute(path)) {
 		path = fs.JoinPath(fs.GetWorkingDirectory(), path);
 	}
-	// The kernel rejects a `..` segment, so resolve them lexically.
-	auto separator = fs.PathSeparator(path);
-	vector<string> resolved;
-	for (auto &segment : StringUtil::Split(path, separator)) {
-		if (segment.empty() || segment == ".") {
-			continue;
-		}
-		if (segment == "..") {
-			if (!resolved.empty()) {
-				resolved.pop_back();
-			}
-			continue;
-		}
-		resolved.push_back(segment);
-	}
-	string prefix = StringUtil::StartsWith(path, separator) ? separator : string();
-	return prefix + StringUtil::Join(resolved, separator);
+	return ResolveAbsolutePath(fs, path);
 }
 
 shared_ptr<HudiTableHandle> HudiTableHandle::Open(const string &uri, const string &hudi_options) {
