@@ -2,6 +2,7 @@
 
 #include "hudi_file_io.hpp"
 
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -165,6 +166,13 @@ static shared_ptr<HudiTableHandle> OpenTable(ClientContext &context, const strin
                                              bool duckdb_file_system) {
 	if (duckdb_file_system) {
 		return HudiOpenWithDuckDBFileSystem(context, uri, hudi_options);
+	}
+	// The native path bypasses the host file system, so the host policy has
+	// to be re-checked here or a disabled file system stays readable through
+	// the kernel's object store.
+	auto denial = HudiNativeIoDenial(context, uri);
+	if (!denial.empty()) {
+		throw PermissionException("hudi_scan: %s", denial);
 	}
 	return HudiTableHandle::Open(uri, hudi_options);
 }

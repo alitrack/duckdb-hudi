@@ -2,6 +2,7 @@
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -174,6 +175,40 @@ static bool HasStorageOptions(const string &hudi_options) {
 	return false;
 }
 
+// Native I/O bypasses the host file system entirely, so the host policy must
+// be re-checked before falling back to it: `enable_external_access=false`
+// forbids file access that read_parquet would also refuse, and a file system
+// named in `disabled_filesystems` must not be reached through the kernel's
+// object store instead. A non-empty result names the policy; empty means the
+// native fallback may proceed.
+string HudiNativeIoDenial(ClientContext &context, const string &uri) {
+	if (!BooleanSetting(context, "enable_external_access", true)) {
+		return "file system operations are disabled by enable_external_access=false";
+	}
+	// `SET disabled_filesystems` lands on the database's file system (no
+	// setting value backs it), so the disabled list is read from there: the
+	// native path must not reach a file system the host has switched off.
+	auto &fs = FileSystem::GetFileSystem(context);
+	string extension;
+	// The kernel parses schemes case-insensitively (`S3://` opens s3), while
+	// IsRemoteFile's prefix match is case-sensitive — lower the uri first or
+	// a capitalized scheme is policed as a local file and dials out anyway.
+	// DuckDB's prefix table misses the legacy `abfs://`/`wasb(s)://` azure
+	// spellings, so they are added here.
+	auto lowered = StringUtil::Lower(uri);
+	auto remote = FileSystem::IsRemoteFile(lowered, extension) || StringUtil::StartsWith(lowered, "abfs://") ||
+	              StringUtil::StartsWith(lowered, "wasb://") || StringUtil::StartsWith(lowered, "wasbs://");
+	if (remote) {
+		if (fs.SubSystemIsDisabled("S3FileSystem") || fs.SubSystemIsDisabled("HTTPFileSystem") ||
+		    fs.SubSystemIsDisabled("AzureFileSystem")) {
+			return "native object-store access would bypass a remote file system disabled by configuration";
+		}
+	} else if (fs.SubSystemIsDisabled("LocalFileSystem")) {
+		return "native object-store access would bypass LocalFileSystem disabled by configuration";
+	}
+	return "";
+}
+
 bool HudiShouldReadThroughDuckDB(ClientContext &context, const string &uri, const string &hudi_options) {
 	if (!BooleanSetting(context, "hudi_duckdb_file_system", true) || HasStorageOptions(hudi_options)) {
 		return false;
@@ -253,6 +288,16 @@ shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context,
 	}
 	auto handle = make_shared_ptr<HudiTableHandle>(table);
 	handle->duckdb_file_system = through_io != 0;
+	if (!handle->duckdb_file_system) {
+		// The open fell back to hudi-rs's own I/O. That fallback is the
+		// documented escape hatch for a refused DuckDB file system, but the
+		// host policy may forbid native access too — fail closed then,
+		// instead of leaking through the object store.
+		auto denial = HudiNativeIoDenial(context, uri);
+		if (!denial.empty()) {
+			throw PermissionException("read_hudi: %s", denial);
+		}
+	}
 	return handle;
 }
 

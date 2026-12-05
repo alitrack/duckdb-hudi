@@ -1,6 +1,7 @@
 #include "hudi_metadata.hpp"
 
 #include "hudi_arrow_reader.hpp"
+#include "hudi_file_io.hpp"
 #include "hudi_ffi.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -31,13 +32,23 @@ static void RejectEmbeddedNul(const string &value, const string &fn, const char 
 static string Describe(ClientContext &context, const string &uri_p, int kind) {
 	auto uri = HudiResolveUri(context, uri_p);
 	RejectEmbeddedNul(uri, "hudi_info", "table path");
-	HudiTable *table = nullptr;
-	if (hudi_table_open(uri.c_str(), nullptr, &table) != 0) {
-		return "Error: " + HudiLastError();
+	// The metadata functions must obey the same host file-system policy as
+	// the scan: route through DuckDB's file system when the scan would, and
+	// refuse the native object store when the policy forbids it (C4-F1).
+	shared_ptr<HudiTableHandle> handle;
+	if (HudiUseDuckDBFileSystem(context, uri, "")) {
+		handle = HudiOpenWithDuckDBFileSystem(context, uri, "");
+	} else if (auto denial = HudiNativeIoDenial(context, uri); !denial.empty()) {
+		return "Error: " + denial;
+	} else {
+		HudiTable *table = nullptr;
+		if (hudi_table_open(uri.c_str(), nullptr, &table) != 0) {
+			return "Error: " + HudiLastError();
+		}
+		handle = make_shared_ptr<HudiTableHandle>(table);
 	}
-	HudiTableHandle handle(table);
 	char *text = nullptr;
-	if (hudi_table_describe(handle.ptr, kind, &text) != 0) {
+	if (hudi_table_describe(handle->ptr, kind, &text) != 0) {
 		return "Error: " + HudiLastError();
 	}
 	string result(text);
@@ -139,11 +150,20 @@ static unique_ptr<FunctionData> HudiMetadataBind(ClientContext &context, TableFu
 	}
 	result->uri = HudiResolveUri(context, result->uri);
 	RejectEmbeddedNul(result->uri, result->function_name, "table path");
-	HudiTable *table = nullptr;
-	if (hudi_table_open(result->uri.c_str(), nullptr, &table) != 0) {
-		ThrowHudiError(result->function_name);
+	// Same host file-system policy as the scan: DuckDB's file system when the
+	// scan would use it, a denial when the policy forbids the native object
+	// store (C4-F1).
+	if (HudiUseDuckDBFileSystem(context, result->uri, "")) {
+		result->table = HudiOpenWithDuckDBFileSystem(context, result->uri, "");
+	} else if (auto denial = HudiNativeIoDenial(context, result->uri); !denial.empty()) {
+		throw PermissionException("%s: %s", result->function_name, denial);
+	} else {
+		HudiTable *table = nullptr;
+		if (hudi_table_open(result->uri.c_str(), nullptr, &table) != 0) {
+			ThrowHudiError(result->function_name);
+		}
+		result->table = make_shared_ptr<HudiTableHandle>(table);
 	}
-	result->table = make_shared_ptr<HudiTableHandle>(table);
 
 	// Learn the result columns from the zero-row schema stream: no data of the
 	// function is read at bind, so a schema-only query (DESCRIBE, LIMIT 0) does
