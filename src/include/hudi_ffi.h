@@ -101,6 +101,10 @@ void hudi_table_free(HudiTable *table);
 // Writes 1 into out when the table still matches its timeline in storage, 0
 // when the timeline changed and the table has to be opened again.
 int hudi_table_is_current(const HudiTable *table, int *out);
+// The snapshot id (latest completed commit timestamp) of the timeline the
+// handle was opened at; "unknown" when none completed. Free the result with
+// hudi_string_free.
+int hudi_table_snapshot_id(const HudiTable *table, char **out);
 // Exports the table's read schema into out.
 int hudi_table_schema(const HudiTable *table, struct ArrowSchema *out);
 // kind 0: the hudi_info summary line; 1: the hudi_files listing. Free the

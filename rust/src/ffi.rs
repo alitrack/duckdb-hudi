@@ -257,6 +257,25 @@ pub unsafe extern "C" fn hudi_table_schema(
     })
 }
 
+/// The snapshot id (latest completed commit timestamp) of the timeline the
+/// handle was opened at; free the result with `hudi_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_snapshot_id(
+    table: *const HudiTable,
+    out: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        let table = table.as_ref().ok_or("hudi_table_snapshot_id: table is null")?;
+        if out.is_null() {
+            return Err("hudi_table_snapshot_id: out is null".into());
+        }
+        let text = kernel::table_snapshot_id(&table.opened.table);
+        let c = CString::new(text.replace('\0', "\\0")).map_err(|e| format!("hudi: {e}"))?;
+        *out = c.into_raw();
+        Ok(())
+    })
+}
+
 /// `kind` 0: the `hudi_info` summary line; 1: the `hudi_files` listing, one
 /// slice per line. Free the result with `hudi_string_free`.
 #[no_mangle]

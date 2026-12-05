@@ -36,7 +36,7 @@ static string Describe(ClientContext &context, const string &uri_p, int kind) {
 	// the scan: route through DuckDB's file system when the scan would, and
 	// refuse the native object store when the policy forbids it (C4-F1).
 	shared_ptr<HudiTableHandle> handle;
-	if (HudiUseDuckDBFileSystem(context, uri, "")) {
+	if (HudiShouldReadThroughDuckDB(context, uri, "")) {
 		handle = HudiOpenWithDuckDBFileSystem(context, uri, "");
 	} else if (auto denial = HudiNativeIoDenial(context, uri); !denial.empty()) {
 		return "Error: " + denial;
@@ -153,7 +153,7 @@ static unique_ptr<FunctionData> HudiMetadataBind(ClientContext &context, TableFu
 	// Same host file-system policy as the scan: DuckDB's file system when the
 	// scan would use it, a denial when the policy forbids the native object
 	// store (C4-F1).
-	if (HudiUseDuckDBFileSystem(context, result->uri, "")) {
+	if (HudiShouldReadThroughDuckDB(context, result->uri, "")) {
 		result->table = HudiOpenWithDuckDBFileSystem(context, result->uri, "");
 	} else if (auto denial = HudiNativeIoDenial(context, result->uri); !denial.empty()) {
 		throw PermissionException("%s: %s", result->function_name, denial);

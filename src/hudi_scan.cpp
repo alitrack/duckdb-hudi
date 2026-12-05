@@ -188,6 +188,27 @@ static void RejectEmbeddedNul(const string &value, const string &fn, const char 
 	}
 }
 
+// FNV-1a over the planned schema: every raw column name and type, each
+// length-prefixed so adjacent values cannot splice into one another.
+static string SchemaFingerprint(const vector<string> &raw_names, const vector<LogicalType> &types) {
+	uint64_t hash = 1469598103934665603ULL;
+	auto mix = [&hash](const string &value) {
+		hash ^= value.size();
+		hash *= 1099511628211ULL;
+		for (char c : value) {
+			hash ^= static_cast<unsigned char>(c);
+			hash *= 1099511628211ULL;
+		}
+	};
+	for (auto &name : raw_names) {
+		mix(name);
+	}
+	for (auto &type : types) {
+		mix(type.ToString());
+	}
+	return to_string(hash);
+}
+
 // Opens the table of `bind` and reads its schema.
 static void OpenTable(ClientContext &context, HudiScanBindData &bind) {
 	bind.table = HudiTableCache::Get(context, bind.uri, bind.hudi_options);
@@ -208,6 +229,17 @@ static void OpenTable(ClientContext &context, HudiScanBindData &bind) {
 		bind.raw_names.push_back(name ? name : "");
 	}
 	bind.types = bind.arrow_table.GetTypes();
+	// What this plan was built against (C1-10): the schema fingerprint and
+	// the snapshot id of the opened timeline, both carried through
+	// serialization so a migrated plan can be told apart from its table.
+	bind.schema_fingerprint = SchemaFingerprint(bind.raw_names, bind.types);
+	char *snapshot = nullptr;
+	if (hudi_table_snapshot_id(bind.table->handle->ptr, &snapshot) == 0 && snapshot) {
+		bind.snapshot_id = snapshot;
+		hudi_string_free(snapshot);
+	} else {
+		bind.snapshot_id = "unknown";
+	}
 }
 
 static unique_ptr<FunctionData> HudiScanBind(ClientContext &context, TableFunctionBindInput &input,
@@ -663,6 +695,8 @@ void HudiScanBindData::Serialize(Serializer &serializer) {
 	serializer.WriteProperty(108, "plan_query", plan_query);
 	WriteFilters(serializer, 109, "filters", filters);
 	WriteFilters(serializer, 110, "bounded_filters", bounded_filters);
+	serializer.WriteProperty(111, "snapshot_id", snapshot_id);
+	serializer.WriteProperty(112, "schema_fingerprint", schema_fingerprint);
 }
 
 unique_ptr<HudiScanBindData> HudiScanBindData::Deserialize(Deserializer &deserializer) {
@@ -679,9 +713,25 @@ unique_ptr<HudiScanBindData> HudiScanBindData::Deserialize(Deserializer &deseria
 	deserializer.ReadProperty(108, "plan_query", result->plan_query);
 	result->filters = ReadFilters(deserializer, 109, "filters");
 	result->bounded_filters = ReadFilters(deserializer, 110, "bounded_filters");
+	string planned_snapshot;
+	string planned_schema;
+	deserializer.ReadProperty(111, "snapshot_id", planned_snapshot);
+	deserializer.ReadProperty(112, "schema_fingerprint", planned_schema);
 	// Within a statement this is the entry the scan read, so the copy sees the
 	// same snapshot.
 	OpenTable(context, *result);
+	// The fingerprints are what the serialized plan was built against; the
+	// fields now carry the reopened table's. A schema difference cannot be
+	// planned at all (column positions and types are baked into the plan), so
+	// it fails loudly instead of silently reading different columns (C1-10).
+	// A snapshot difference is fine on its own: the scan replans fresh on the
+	// reopened handle, and the serialized predicates stay valid row filters.
+	if (planned_schema != result->schema_fingerprint) {
+		throw InvalidInputException(
+		    "hudi_scan: the table at %s changed since this statement was planned (schema %s -> %s, snapshot %s) — "
+		    "re-run the query to bind the new schema",
+		    result->uri, planned_schema, result->schema_fingerprint, planned_snapshot);
+	}
 	return result;
 }
 

@@ -1069,6 +1069,17 @@ fn file_slice_line(uri: &str, fs: &FileSlice) -> String {
     format!("{uri}/{base}\t{kind}\t{size}\t{logs} log")
 }
 
+/// The snapshot id of the timeline a handle was opened at: the latest
+/// completed commit timestamp, `unknown` when none completed yet. Serialization
+/// round-trips carry it so a deserialize into a fresh instance can tell a
+/// newer snapshot from the one the statement was planned against.
+pub fn table_snapshot_id(table: &Table) -> String {
+    table
+        .get_timeline()
+        .get_latest_commit_timestamp()
+        .unwrap_or_else(|_| "unknown".into())
+}
+
 /// Collect a table's summary line and file list via the kernel.
 pub fn table_metadata(uri: &str, table: &Table) -> Result<(String, Vec<String>), String> {
     runtime().block_on(async {
