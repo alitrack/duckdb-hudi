@@ -90,8 +90,13 @@ int hudi_table_open(const char *uri, const char *hudi_options, HudiTable **out);
 // Takes ownership of `io->ctx` whether or not the open succeeds. When `io`
 // reports HUDI_IO_DENIED for a read of the table, the table is opened with the
 // library's own I/O; `through_io` says which one it reads with.
-int hudi_table_open_with_io(const char *uri, const char *hudi_options, const HudiFileIo *io, HudiTable **out,
-                            int *through_io);
+// `secret_keys` and `secret_values` hold the `secret_count` fields (key_id,
+// secret, session_token, region, endpoint, url_style, use_ssl) of the S3
+// secret `io` reads an s3 or s3a table with; the table is listed with them.
+// With none, listing uses the storage options and environment alone.
+int hudi_table_open_with_io(const char *uri, const char *hudi_options, const HudiFileIo *io,
+                            const char *const *secret_keys, const char *const *secret_values, size_t secret_count,
+                            HudiTable **out, int *through_io);
 void hudi_table_free(HudiTable *table);
 // Writes 1 into out when the table still matches its timeline in storage, 0
 // when the timeline changed and the table has to be opened again.

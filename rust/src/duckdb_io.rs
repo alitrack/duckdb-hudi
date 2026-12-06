@@ -70,6 +70,9 @@ pub struct FileIo {
     ctx: *mut c_void,
     read: HudiReadFn,
     release: Option<HudiReleaseFn>,
+    /// The fields of the S3 secret the engine reads the table with, by name;
+    /// empty when the engine passed none.
+    secret: Vec<(String, String)>,
 }
 
 // The callbacks are thread-safe by contract, and the context is only passed
@@ -85,11 +88,21 @@ impl FileIo {
             ctx: io.ctx,
             read: io.read.unwrap_or(noop_read),
             release: io.release,
+            secret: Vec::new(),
         };
         if io.read.is_none() {
             return Err("hudi: the file I/O has no read callback".into());
         }
         Ok(owned)
+    }
+
+    pub fn with_secret(mut self, secret: Vec<(String, String)>) -> Self {
+        self.secret = secret;
+        self
+    }
+
+    pub(crate) fn secret(&self) -> &[(String, String)] {
+        &self.secret
     }
 
     fn read(

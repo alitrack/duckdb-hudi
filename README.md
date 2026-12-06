@@ -39,8 +39,10 @@ SELECT * FROM hudi_scan('/path/to/v9table',
 SELECT * FROM hudi_scan('/path/to/table', start => '20250117083125837');
 
 -- Cloud / storage credentials and reader tuning, passed through to the kernel.
--- No hudi_option: the kernel's standard credential chain (env, profile, instance
--- metadata) signs the read, so a first cloud read needs no keys at all:
+-- No hudi_option: the kernel's standard credential chain (env, instance
+-- metadata) signs the read, so a first cloud read needs no keys at all. An AWS
+-- profile or `aws sso login` reaches the table through a DuckDB secret instead
+-- (see "Remote reads through DuckDB's file system"):
 SELECT * FROM hudi_scan('s3://bucket/table');
 -- Explicit keys use the kernel's object-store names (aws_region,
 -- aws_access_key_id, aws_secret_access_key, ...), not Hudi's hoodie.* config keys,
@@ -219,9 +221,16 @@ without asking the store again, whatever `validate_external_file_cache` says;
 the files under `.hoodie/` change in place, so their cached blocks are always
 validated. `SET enable_external_file_cache = false` turns the cache off.
 
-Listing the timeline and partitions stays with the kernel, which takes its
-credentials the way it does for any `read_hudi` without storage options (the
-`AWS_*`, `AZURE_*` and `GOOGLE_*` environment, or the instance's own
+Listing the timeline and partitions stays with the kernel. For an `s3://` or
+`s3a://` table it lists with the matching secret's credentials, region,
+endpoint and URL style, so a `credential_chain` secret over an `aws sso login`
+session reaches the table with no credential variables set (name the profile
+with `AWS_PROFILE`, or with `CHAIN 'sso', PROFILE '...'` in the secret).
+The values are copied when the table is opened: a secret created again with
+other credentials reaches listing once the table is opened again. Without a
+region in the secret or the environment, the kernel asks S3 for the bucket's
+region. `gs://`, `az://` and `abfss://` tables are listed with the kernel's own
+credentials (the `AZURE_*` and `GOOGLE_*` environment, or the instance's own
 credentials), so both need access to the table. `http(s)://` tables, local
 tables and the metadata functions below always use the kernel's I/O.
 

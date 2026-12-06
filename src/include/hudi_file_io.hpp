@@ -10,12 +10,13 @@ namespace duckdb {
 // scheme is s3, s3a, gs, az or abfss with its extension loaded, and a DuckDB
 // secret matches `uri`. The undocumented `hudi_duckdb_file_system_local` also
 // routes local paths, for tests.
-bool HudiUseDuckDBFileSystem(ClientContext &context, const string &uri, const string &hudi_options);
+bool HudiShouldReadThroughDuckDB(ClientContext &context, const string &uri, const string &hudi_options);
 
 // Opens the table at `uri`, reading its files through DuckDB's caching file
-// system on `context`'s connection. Listing stays with hudi-rs. When DuckDB is
-// refused access to the table's files, the table is opened with hudi-rs's own
-// I/O, and the handle says so.
+// system on `context`'s connection. Listing stays with hudi-rs, which lists an
+// s3 or s3a table with the credentials, region and endpoint of the DuckDB
+// secret the reads use. When DuckDB is refused access to the table's files,
+// the table is opened with hudi-rs's own I/O, and the handle says so.
 shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context, const string &uri,
                                                          const string &hudi_options);
 

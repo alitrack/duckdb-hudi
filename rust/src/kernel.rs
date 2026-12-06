@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -228,7 +229,8 @@ pub fn open_table(
 }
 
 /// A store that reads through `io` and lists and writes through the store
-/// hudi-rs would build for `uri` from the same options.
+/// hudi-rs would build for `uri` from the same options. An s3 or s3a table
+/// is listed with the secret `io` reads it with, when `io` carries one.
 fn engine_object_store(
     uri: &str,
     open_opts: &[(String, String)],
@@ -236,9 +238,136 @@ fn engine_object_store(
 ) -> Result<Arc<DuckDbObjectStore>, String> {
     let url = table_url(uri)?;
     let root = store_root(&url)?;
-    let options = fallback_storage_options(open_opts, std::env::vars());
+    let mut options = fallback_storage_options(open_opts, std::env::vars());
+    if let Some(bucket) = s3_bucket(&url).filter(|_| !io.secret().is_empty()) {
+        apply_s3_secret(&mut options, bucket, io.secret());
+        if !REGION_OPTIONS.iter().any(|key| options.contains_key(*key)) {
+            if let Some(region) = bucket_region(bucket) {
+                options.insert("aws_region".to_string(), region);
+            }
+        }
+    }
     let fallback = shared_object_store(&url, root.clone(), options)?;
     Ok(Arc::new(DuckDbObjectStore::new(root, io, fallback)))
+}
+
+/// The bucket of an `s3://` or `s3a://` table.
+fn s3_bucket(url: &Url) -> Option<&str> {
+    matches!(url.scheme(), "s3" | "s3a")
+        .then(|| url.host_str())
+        .flatten()
+}
+
+/// Storage options, as the environment names them, that sign S3 requests or
+/// choose the host they go to: a secret's listing takes these from the secret
+/// alone.
+const S3_SECRET_OPTIONS: [&str; 7] = [
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_token",
+    "aws_endpoint",
+    "aws_endpoint_url",
+    "aws_endpoint_url_s3",
+];
+
+/// Storage options that settle which region or host an S3 store addresses.
+const REGION_OPTIONS: [&str; 3] = ["aws_region", "aws_default_region", "aws_endpoint"];
+
+/// Makes `options` reach `bucket` the way the engine does with the S3 secret
+/// `secret` (fields `key_id`, `secret`, `session_token`, `region`,
+/// `endpoint`, `url_style`, `use_ssl`): it signs with the secret's keys, or
+/// not at all when the secret lacks either, and takes its region and endpoint.
+/// The environment's credentials and endpoints are dropped, so the secret's
+/// keys never go to a host it does not name.
+fn apply_s3_secret(
+    options: &mut HashMap<String, String>,
+    bucket: &str,
+    secret: &[(String, String)],
+) {
+    let field = |name: &str| {
+        secret
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    let mut from_secret: Vec<(&str, String)> = Vec::new();
+    match (field("key_id"), field("secret")) {
+        (Some(key_id), Some(secret_key)) => {
+            from_secret.push(("aws_access_key_id", key_id.into()));
+            from_secret.push(("aws_secret_access_key", secret_key.into()));
+            from_secret.extend(field("session_token").map(|v| ("aws_session_token", v.into())));
+        }
+        _ => from_secret.push(("aws_skip_signature", "true".into())),
+    }
+    from_secret.extend(field("region").map(|v| ("aws_region", v.into())));
+    if let Some(endpoint) = field("endpoint").filter(|endpoint| !is_aws_endpoint(endpoint)) {
+        let use_ssl = field("use_ssl").is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+        let (scheme, host) = endpoint
+            .split_once("://")
+            .unwrap_or((if use_ssl { "https" } else { "http" }, endpoint));
+        let host = host.trim_end_matches('/');
+        // object_store sends a virtual-hosted request to the endpoint as given,
+        // so it has to name the bucket's own host.
+        let virtual_hosted =
+            field("url_style").is_some_and(|style| style.eq_ignore_ascii_case("vhost"));
+        let endpoint = if virtual_hosted {
+            format!("{scheme}://{bucket}.{host}")
+        } else {
+            format!("{scheme}://{host}")
+        };
+        from_secret.push(("aws_endpoint", endpoint));
+        from_secret.push((
+            "aws_virtual_hosted_style_request",
+            virtual_hosted.to_string(),
+        ));
+        if scheme.eq_ignore_ascii_case("http") {
+            from_secret.push(("aws_allow_http", "true".into()));
+        }
+    }
+    options.retain(|key, _| !S3_SECRET_OPTIONS.contains(&key.as_str()));
+    options.extend(from_secret.into_iter().map(|(k, v)| (k.to_string(), v)));
+}
+
+/// Whether `endpoint` is an AWS S3 endpoint, which object_store derives from
+/// the region on its own.
+fn is_aws_endpoint(endpoint: &str) -> bool {
+    let host = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let host = host.split(['/', ':']).next().unwrap_or_default();
+    host.starts_with("s3.") && host.ends_with(".amazonaws.com")
+}
+
+/// What asking S3 for a bucket's region found, `None` where it failed, so a
+/// bucket is asked once per process.
+static BUCKET_REGIONS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+/// The region of the S3 bucket `bucket`, from a `HeadBucket` request, which
+/// answers with the region even when it denies access; `None` when the
+/// request fails.
+fn bucket_region(bucket: &str) -> Option<String> {
+    let regions = BUCKET_REGIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(region) = regions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(bucket)
+    {
+        return region.clone();
+    }
+    let client = object_store::ClientOptions::new()
+        .with_connect_timeout(Duration::from_secs(5))
+        .with_timeout(Duration::from_secs(10));
+    let region = runtime()
+        .block_on(object_store::aws::resolve_bucket_region(bucket, &client))
+        .ok();
+    let mut regions = regions.lock().unwrap_or_else(PoisonError::into_inner);
+    if regions.len() >= MAX_SHARED_STORES {
+        regions.clear();
+    }
+    regions.insert(bucket.to_string(), region.clone());
+    region
 }
 
 fn table_url(uri: &str) -> Result<Url, String> {
@@ -1883,6 +2012,292 @@ pub(crate) mod tests {
         );
         assert!(!options.contains_key("hoodie.read.as.of.timestamp"));
         assert!(!options.contains_key("home"));
+    }
+
+    fn secret(fields: &[(&str, &str)]) -> Vec<(String, String)> {
+        fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn with_secret(env: &[(&str, &str)], fields: &[(&str, &str)]) -> HashMap<String, String> {
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let mut options = fallback_storage_options(&[], env);
+        apply_s3_secret(&mut options, "bucket", &secret(fields));
+        options
+    }
+
+    fn option<'a>(options: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+        options.get(key).map(String::as_str)
+    }
+
+    #[test]
+    fn an_s3_secret_replaces_the_environment_credentials() {
+        // A credential_chain secret: resolved keys, a session token, the
+        // profile's region and the AWS endpoint httpfs records for it.
+        let env = [
+            ("AWS_ACCESS_KEY_ID", "env-key"),
+            ("AWS_SECRET_ACCESS_KEY", "env-secret"),
+            ("AWS_SESSION_TOKEN", "env-token"),
+            ("AWS_REGION", "us-east-1"),
+        ];
+        let options = with_secret(
+            &env,
+            &[
+                ("key_id", "key0"),
+                ("secret", "secret0"),
+                ("session_token", "token0"),
+                ("region", "eu-west-1"),
+                ("endpoint", "s3.amazonaws.com"),
+                ("url_style", "vhost"),
+                ("use_ssl", "true"),
+            ],
+        );
+        assert_eq!(option(&options, "aws_access_key_id"), Some("key0"));
+        assert_eq!(option(&options, "aws_secret_access_key"), Some("secret0"));
+        assert_eq!(option(&options, "aws_session_token"), Some("token0"));
+        assert_eq!(option(&options, "aws_region"), Some("eu-west-1"));
+        assert_eq!(option(&options, "aws_endpoint"), None);
+        assert_eq!(option(&options, "aws_virtual_hosted_style_request"), None);
+        assert_eq!(option(&options, "aws_skip_signature"), None);
+
+        // Explicit keys with no token: the environment's token is not mixed in,
+        // and the environment's region stays when the secret has none.
+        let options = with_secret(
+            &env,
+            &[
+                ("key_id", "key0"),
+                ("secret", "secret0"),
+                ("session_token", ""),
+                ("region", ""),
+            ],
+        );
+        assert_eq!(option(&options, "aws_access_key_id"), Some("key0"));
+        assert_eq!(option(&options, "aws_session_token"), None);
+        assert_eq!(option(&options, "aws_region"), Some("us-east-1"));
+
+        // No keys, or only one of the two: listing goes unsigned.
+        let options = with_secret(&env, &[("key_id", "key0"), ("secret", " ")]);
+        assert_eq!(option(&options, "aws_skip_signature"), Some("true"));
+        assert_eq!(option(&options, "aws_access_key_id"), None);
+        assert_eq!(option(&options, "aws_secret_access_key"), None);
+        assert_eq!(option(&options, "aws_session_token"), None);
+    }
+
+    #[test]
+    fn an_s3_secret_drops_the_environment_endpoints() {
+        let env = [
+            ("AWS_ENDPOINT", "https://elsewhere"),
+            ("AWS_ENDPOINT_URL", "https://elsewhere"),
+            ("AWS_ENDPOINT_URL_S3", "https://elsewhere"),
+        ];
+        let secret = [
+            ("key_id", "key0"),
+            ("secret", "secret0"),
+            ("region", "us-west-2"),
+        ];
+        let options = with_secret(&env, &secret);
+        for key in ["aws_endpoint", "aws_endpoint_url", "aws_endpoint_url_s3"] {
+            assert_eq!(option(&options, key), None, "{key}");
+        }
+        let options = with_secret(
+            &env,
+            &[("endpoint", "localhost:9000"), ("use_ssl", "false")],
+        );
+        assert_eq!(
+            option(&options, "aws_endpoint"),
+            Some("http://localhost:9000")
+        );
+        assert_eq!(option(&options, "aws_endpoint_url"), None);
+        assert_eq!(option(&options, "aws_endpoint_url_s3"), None);
+    }
+
+    #[test]
+    fn an_s3_secret_endpoint_keeps_its_scheme_and_url_style() {
+        // MinIO: path style over plain HTTP.
+        let options = with_secret(
+            &[("AWS_ENDPOINT", "https://elsewhere")],
+            &[
+                ("key_id", "key0"),
+                ("secret", "secret0"),
+                ("endpoint", "localhost:9000"),
+                ("url_style", "path"),
+                ("use_ssl", "false"),
+            ],
+        );
+        assert_eq!(
+            option(&options, "aws_endpoint"),
+            Some("http://localhost:9000")
+        );
+        assert_eq!(
+            option(&options, "aws_virtual_hosted_style_request"),
+            Some("false")
+        );
+        assert_eq!(option(&options, "aws_allow_http"), Some("true"));
+
+        // Virtual-hosted style on a custom endpoint addresses the bucket's host.
+        let options = with_secret(
+            &[],
+            &[
+                ("key_id", "key0"),
+                ("secret", "secret0"),
+                ("region", "auto"),
+                ("endpoint", "account0.r2.cloudflarestorage.com/"),
+                ("url_style", "vhost"),
+                ("use_ssl", "true"),
+            ],
+        );
+        assert_eq!(
+            option(&options, "aws_endpoint"),
+            Some("https://bucket.account0.r2.cloudflarestorage.com")
+        );
+        assert_eq!(
+            option(&options, "aws_virtual_hosted_style_request"),
+            Some("true")
+        );
+        assert_eq!(option(&options, "aws_allow_http"), None);
+        assert_eq!(option(&options, "aws_region"), Some("auto"));
+
+        // An endpoint given with its scheme keeps it, whatever use_ssl says.
+        let options = with_secret(
+            &[],
+            &[
+                ("key_id", "k"),
+                ("secret", "s"),
+                ("endpoint", "http://minio:9000"),
+                ("use_ssl", "true"),
+            ],
+        );
+        assert_eq!(option(&options, "aws_endpoint"), Some("http://minio:9000"));
+        assert_eq!(option(&options, "aws_allow_http"), Some("true"));
+        assert_eq!(
+            option(&options, "aws_virtual_hosted_style_request"),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn aws_endpoints_are_left_to_the_region() {
+        for endpoint in [
+            "s3.amazonaws.com",
+            "s3.eu-west-1.amazonaws.com",
+            "https://s3.us-west-2.amazonaws.com/",
+            "s3.dualstack.us-east-1.amazonaws.com:443",
+        ] {
+            assert!(is_aws_endpoint(endpoint), "{endpoint}");
+        }
+        for endpoint in [
+            "localhost:9000",
+            "account0.r2.cloudflarestorage.com",
+            "storage.googleapis.com",
+            "s3.example.com",
+        ] {
+            assert!(!is_aws_endpoint(endpoint), "{endpoint}");
+        }
+    }
+
+    /// Answers one request on a local port with an S3 listing of one file and
+    /// one directory, and returns the port and the request it got.
+    fn one_request_s3() -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let body = concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+                "<Name>bucket</Name><Prefix>table/.hoodie/</Prefix><KeyCount>2</KeyCount>",
+                "<MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
+                "<Contents><Key>table/.hoodie/hoodie.properties</Key>",
+                "<LastModified>2026-12-01T00:00:00.000Z</LastModified>",
+                r#"<ETag>"tag0"</ETag><Size>10</Size><StorageClass>STANDARD</StorageClass></Contents>"#,
+                "<CommonPrefixes><Prefix>table/.hoodie/timeline/</Prefix></CommonPrefixes>",
+                "</ListBucketResult>"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (port, server)
+    }
+
+    /// Lists `table/.hoodie/` of `s3://bucket/table` through the store an
+    /// engine-read table gets with `fields` as its secret.
+    fn list_with_secret(fields: &[(&str, &str)]) -> hudi::object_store::ListResult {
+        let (io, _) = crate::duckdb_io::tests::mock_file_io(Default::default());
+        let io = unsafe { FileIo::take(&io) }
+            .unwrap()
+            .with_secret(secret(fields));
+        let store = engine_object_store("s3://bucket/table", &[], io).unwrap();
+        runtime()
+            .block_on(store.list_with_delimiter(Some(&ObjectPath::from("table/.hoodie"))))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_engine_read_s3_table_lists_with_its_secret() {
+        let (port, server) = one_request_s3();
+        let endpoint = format!("127.0.0.1:{port}");
+        let listed = list_with_secret(&[
+            ("key_id", "AKIDLISTINGTEST"),
+            ("secret", "secret0"),
+            ("session_token", "token0"),
+            ("region", "eu-west-1"),
+            ("endpoint", &endpoint),
+            ("url_style", "path"),
+            ("use_ssl", "false"),
+        ]);
+        let request = server.join().unwrap();
+        let request_line = request.lines().next().unwrap_or_default();
+        assert!(
+            request_line.starts_with("GET /bucket?") && request_line.contains("delimiter=%2F"),
+            "{request_line}"
+        );
+        let request = request.to_ascii_lowercase();
+        assert!(
+            request.contains("credential=akidlistingtest/")
+                && request.contains("/eu-west-1/s3/aws4_request"),
+            "the listing is not signed with the secret: {request}"
+        );
+        assert!(
+            request.contains("x-amz-security-token: token0"),
+            "{request}"
+        );
+        assert_eq!(listed.objects.len(), 1);
+        assert_eq!(
+            listed.objects[0].location.as_ref(),
+            "table/.hoodie/hoodie.properties"
+        );
+        assert_eq!(listed.common_prefixes.len(), 1);
+    }
+
+    #[test]
+    fn an_engine_read_s3_table_whose_secret_has_no_keys_lists_unsigned() {
+        let (port, server) = one_request_s3();
+        let endpoint = format!("http://127.0.0.1:{port}");
+        list_with_secret(&[
+            ("key_id", ""),
+            ("secret", ""),
+            ("region", "us-east-1"),
+            ("endpoint", &endpoint),
+        ]);
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(!request.contains("authorization:"), "{request}");
     }
 
     #[test]
