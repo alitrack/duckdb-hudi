@@ -6,7 +6,9 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/storage/external_file_cache/caching_file_system.hpp"
 
@@ -172,7 +174,7 @@ static bool HasStorageOptions(const string &hudi_options) {
 	return false;
 }
 
-bool HudiUseDuckDBFileSystem(ClientContext &context, const string &uri, const string &hudi_options) {
+bool HudiShouldReadThroughDuckDB(ClientContext &context, const string &uri, const string &hudi_options) {
 	if (!BooleanSetting(context, "hudi_duckdb_file_system", true) || HasStorageOptions(hudi_options)) {
 		return false;
 	}
@@ -192,14 +194,61 @@ bool HudiUseDuckDBFileSystem(ClientContext &context, const string &uri, const st
 	}
 }
 
+// The fields of the S3 secret DuckDB reads the files under `uri` with, each
+// read as httpfs reads it (the secret's value, else the matching s3_*
+// setting), empty when unset. Empty for a scheme other than s3 and s3a.
+static vector<pair<string, string>> S3SecretFields(ClientContext &context, const string &uri) {
+	vector<pair<string, string>> fields;
+	auto secret_type = SecretTypeOf(uri);
+	if (!secret_type || string(secret_type) != "s3") {
+		return fields;
+	}
+	static const char *const FIELDS[][2] = {{"key_id", "s3_access_key_id"},
+	                                        {"secret", "s3_secret_access_key"},
+	                                        {"session_token", "s3_session_token"},
+	                                        {"region", "s3_region"},
+	                                        {"endpoint", "s3_endpoint"},
+	                                        {"url_style", "s3_url_style"},
+	                                        {"use_ssl", "s3_use_ssl"}};
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	// A file path, so a secret scoped to the table's directory matches as it
+	// does for the table's reads.
+	auto under_table = StringUtil::EndsWith(uri, "/") ? uri : uri + "/";
+	auto match = SecretManager::Get(context).LookupSecret(transaction, under_table, secret_type);
+	if (!match.HasMatch()) {
+		return fields;
+	}
+	auto secret = dynamic_cast<const KeyValueSecret *>(&match.GetSecret());
+	if (!secret) {
+		return fields;
+	}
+	KeyValueSecretReader reader(*secret, *context.client_data->file_opener);
+	for (auto &field : FIELDS) {
+		Value value;
+		string text;
+		if (reader.TryGetSecretKeyOrSetting(field[0], field[1], value) && !value.IsNull()) {
+			text = value.ToString();
+		}
+		fields.emplace_back(field[0], std::move(text));
+	}
+	return fields;
+}
+
 shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context, const string &uri,
                                                          const string &hudi_options) {
+	auto secret = S3SecretFields(context, uri);
+	vector<const char *> secret_keys;
+	vector<const char *> secret_values;
+	for (auto &field : secret) {
+		secret_keys.push_back(field.first.c_str());
+		secret_values.push_back(field.second.c_str());
+	}
 	HudiFileIo io {new HudiDuckDBFileIo {context.shared_from_this()}, HudiDuckDBRead, HudiDuckDBRelease};
 	HudiTable *table = nullptr;
 	int through_io = 0;
 	// The table owns `io.ctx` from here on, whether or not the open succeeds.
-	if (hudi_table_open_with_io(uri.c_str(), hudi_options.empty() ? nullptr : hudi_options.c_str(), &io, &table,
-	                            &through_io) != 0) {
+	if (hudi_table_open_with_io(uri.c_str(), hudi_options.empty() ? nullptr : hudi_options.c_str(), &io,
+	                            secret_keys.data(), secret_values.data(), secret.size(), &table, &through_io) != 0) {
 		ThrowHudiError("read_hudi");
 	}
 	auto handle = make_shared_ptr<HudiTableHandle>(table);

@@ -180,7 +180,7 @@ idx_t HudiTableCache::ActiveQuery(ClientContext &context) {
 
 shared_ptr<HudiTableEntry> HudiTableCache::Get(ClientContext &context, const string &uri,
                                                const string &hudi_options) {
-	auto duckdb_file_system = HudiUseDuckDBFileSystem(context, uri, hudi_options);
+	auto duckdb_file_system = HudiShouldReadThroughDuckDB(context, uri, hudi_options);
 	Value enabled;
 	auto keep = !context.TryGetCurrentSetting("hudi_table_cache", enabled) || BooleanValue::Get(enabled);
 	// Outside a statement nothing is pinned.

@@ -164,6 +164,9 @@ pub unsafe extern "C" fn hudi_table_open_with_io(
     uri: *const c_char,
     hudi_options: *const c_char,
     io: *const HudiFileIo,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
     out: *mut *mut HudiTable,
     through_io: *mut i32,
 ) -> i32 {
@@ -175,6 +178,22 @@ pub unsafe extern "C" fn hudi_table_open_with_io(
         }
         let uri = required_str(uri, "table uri")?.to_string();
         let hudi_options = optional_string(hudi_options, "hudi_option")?;
+        let keys = optional_slice(secret_keys, secret_count);
+        let values = optional_slice(secret_values, secret_count);
+        if keys.len() != secret_count || values.len() != secret_count {
+            return Err("hudi_table_open_with_io: secret_keys or secret_values is null".into());
+        }
+        let secret = keys
+            .iter()
+            .zip(values)
+            .map(|(&key, &value)| {
+                Ok((
+                    required_str(key, "secret field name")?.to_string(),
+                    required_str(value, "secret field value")?.to_string(),
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let io = io.with_secret(secret);
         let opened = kernel::open_table(&uri, hudi_options, Some(io))?;
         *through_io = i32::from(opened.engine_io);
         let schema =
