@@ -100,18 +100,17 @@ string HudiResolveUri(ClientContext &context, const string &uri) {
 		// A `file:///` URI holding dot segments reaches the kernel's own
 		// path normalization, which collapses `..` lexically and can escape
 		// a symlinked directory the wrong way. Resolve the decoded path on
-		// disk and hand back a canonical file URI. Other schemes and
-		// dot-free file URIs are untouched.
+		// disk and hand back a canonical file URI. Other schemes are untouched.
 		if (!StringUtil::StartsWith(uri, "file:///")) {
 			return uri;
 		}
 		auto path_part = uri.substr(7);
-		auto has_dot = path_part.find("/../") != string::npos || path_part.find("/./") != string::npos ||
-		               StringUtil::EndsWith(path_part, "/..") || StringUtil::EndsWith(path_part, "/.") ||
-		               path_part == "/.." || path_part == "/.";
-		if (!has_dot) {
-			return uri;
-		}
+		// Every file:// URI is resolved through the OS the same way the
+		// bare-path branch is, so the two spellings of one location land on
+		// one cache key even when the working directory is a symlink: a
+		// dot-free file URI left raw while the bare path is realpath'd would
+		// split them apart, and the kernel's own lexical `..` fold can escape
+		// a symlinked directory the wrong way when a dot segment is present.
 		// The kernel reads the decoded path; strip query/fragment (they are
 		// not part of what gets opened) and decode exactly once.
 		auto frag = path_part.find('#');
