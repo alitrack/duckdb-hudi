@@ -204,6 +204,11 @@ void HudiTableCache::StartPlan(ClientContext &context, const shared_ptr<HudiTabl
 	if (query == MAXIMUM_QUERY_ID) {
 		return;
 	}
+	// A cancelled statement starts nothing: QueryEnd would only drop it, and
+	// its kernel task would run reads that no reader waits for.
+	if (context.IsInterrupted()) {
+		return;
+	}
 	auto pending = entry->StartPlan(key, query, start);
 	if (!pending.valid()) {
 		return;
@@ -215,12 +220,25 @@ void HudiTableCache::StartPlan(ClientContext &context, const shared_ptr<HudiTabl
 
 void HudiTableCache::QueryEnd(ClientContext &context) {
 	vector<StartedPlan> to_finish;
+	auto interrupted = context.IsInterrupted();
 	{
 		lock_guard<mutex> guard(lock);
 		pinned.clear();
 		pinned_query = MAXIMUM_QUERY_ID;
 		to_finish = std::move(started);
 		started.clear();
+	}
+	if (interrupted) {
+		// A cancelled statement does not wait for its background plans.
+		// Dropping the future releases the kernel's plan handle, which stops
+		// the plan at its next await point; a read already past its await
+		// points runs on the context-free I/O snapshot (hudi_file_io) and
+		// harms nothing, so no drain is needed. The next read of the table
+		// plans afresh.
+		for (auto &plan : to_finish) {
+			plan.entry->DropPending(plan.key);
+		}
+		return;
 	}
 	// A plan nobody took (a statement that failed before its scan started, a
 	// pushdown pass whose filters a later pass extended) still reads storage,

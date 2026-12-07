@@ -1,26 +1,147 @@
 #include "hudi_file_io.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/opener_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/http/http_util.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/setting_info.hpp"
 #include "duckdb/storage/external_file_cache/caching_file_system.hpp"
 
 #include <cerrno>
 
 namespace duckdb {
 
+// A FileOpener answering from a bind-time settings snapshot and from
+// database-level state only. `TryGetClientContext` is deliberately null and
+// `GetLogger` deliberately serves the database's logger: a background read
+// must not reach the connection that opened its table, whose logger DuckDB
+// replaces (non-atomically) before the statement's work is re-joined.
+class HudiSnapshotOpener : public FileOpener {
+public:
+	HudiSnapshotOpener(ClientContext &context, shared_ptr<DatabaseInstance> db_p) : db(std::move(db_p)) {
+		// The bind-time merged view of every registered setting, client
+		// overrides included. A `SET` after the table was opened is not seen
+		// by its reads, which run on what the open captured; secrets are
+		// deliberately not captured here — the file systems resolve them live
+		// through TryGetSecretManager, which reaches the database's secret
+		// manager and keeps the path-scoped matching a foreground read gets.
+		for (auto &name : DBConfig::GetOptionNames()) {
+			Value value;
+			auto lookup = context.TryGetCurrentSetting(name, value);
+			if (lookup && !value.IsNull()) {
+				settings.emplace(name.GetIdentifierName(), SnapshotSetting {std::move(value), lookup.GetScope()});
+			}
+		}
+	}
+
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result) override {
+		auto entry = settings.find(key.GetIdentifierName());
+		if (entry == settings.end()) {
+			// Unset here is what an unset setting is to a foreground read:
+			// the file system applies its default.
+			return SettingLookupResult();
+		}
+		result = entry->second.value;
+		return SettingLookupResult(entry->second.scope);
+	}
+
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result, FileOpenerInfo &info) override {
+		return TryGetCurrentSetting(key, result);
+	}
+
+	optional_ptr<ClientContext> TryGetClientContext() override {
+		return nullptr;
+	}
+
+	optional_ptr<DatabaseInstance> TryGetDatabase() override {
+		return db.get();
+	}
+
+	HTTPUtil &GetHTTPUtil() override {
+		return HTTPUtil::Get(*db);
+	}
+
+	Logger &GetLogger() const override {
+		return Logger::Get(*db);
+	}
+
+private:
+	struct SnapshotSetting {
+		Value value;
+		SettingScope scope;
+	};
+
+	shared_ptr<DatabaseInstance> db;
+	case_insensitive_map_t<SnapshotSetting> settings;
+};
+
+// The snapshot's file system: the database's raw file system (the same one
+// DatabaseFileSystem wraps) with the snapshot's opener pushed into every
+// call, exactly the way the connection's ClientFileSystem pushes the
+// connection's opener. An OpenerFileSystem takes no explicit opener — its
+// own is pushed automatically — so background reads open files without
+// passing one down.
+class HudiSnapshotFileSystem : public OpenerFileSystem {
+public:
+	HudiSnapshotFileSystem(FileSystem &fs_p, shared_ptr<HudiSnapshotOpener> opener_p)
+	    : fs(fs_p), opener(std::move(opener_p)) {
+	}
+
+	FileSystem &GetFileSystem() const override {
+		return fs;
+	}
+
+	optional_ptr<FileOpener> GetOpener() const override {
+		return opener.get();
+	}
+
+private:
+	FileSystem &fs;
+	shared_ptr<HudiSnapshotOpener> opener;
+};
+
+// The I/O capability a background read uses, built once on the thread that
+// opened the table and immutable afterwards. Nothing here reaches a
+// ClientContext: DuckDB tears a statement's client state down (logger swap
+// included) before `QueryEnd` re-joins its work, so a read that touched the
+// context there would race that teardown. Reads instead hold the database
+// itself: 8d78114 has no separate database shutdown — destroying
+// DatabaseInstance is the shutdown — so the shared reference below postpones
+// it until the last read is done, and every database-level thing a read
+// touches (secret manager, HTTP util, file system registry, external file
+// cache, global settings) lives that long with it.
+struct HudiIoSnapshot {
+	explicit HudiIoSnapshot(ClientContext &context)
+	    : db(context.db), opener(make_shared_ptr<HudiSnapshotOpener>(context, db)),
+	      snapshot_fs(make_shared_ptr<HudiSnapshotFileSystem>(*DBConfig::GetConfig(*db).file_system, opener)),
+	      caching_fs(*snapshot_fs, *db) {
+	}
+
+	shared_ptr<DatabaseInstance> db;
+	shared_ptr<HudiSnapshotOpener> opener;
+	shared_ptr<HudiSnapshotFileSystem> snapshot_fs;
+	CachingFileSystem caching_fs;
+};
+
 struct HudiDuckDBFileIo {
-	// Weak, so a table kept past its connection fails its reads instead of
-	// reaching a destroyed context.
-	weak_ptr<ClientContext> context;
+	// The table owns the snapshot for as long as it owns this io, and the
+	// kernel's tasks using them outlive neither: a read running past its
+	// statement (a cancelled query's trailing engine read, say) holds the
+	// snapshot, not the connection, and needs no drain to be safe.
+	shared_ptr<HudiIoSnapshot> snapshot;
 };
 
 static void SetError(HudiReadSink *sink, const string &message) {
@@ -69,15 +190,14 @@ static int FailureStatus(const ErrorData &error) {
 
 static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 	try {
-		auto context = static_cast<HudiDuckDBFileIo *>(ctx)->context.lock();
-		if (!context) {
-			SetError(sink, "the connection that opened the table is closed");
-			return HUDI_IO_ERROR;
-		}
-		if (context->IsInterrupted()) {
-			SetError(sink, "the query was interrupted");
-			return HUDI_IO_ERROR;
-		}
+		// Context-free by construction: everything a read needs is in the
+		// snapshot, so this never touches the connection that opened the
+		// table — not even to check whether its query was interrupted. A
+		// read of a cancelled query runs to its own natural bound and its
+		// result is discarded; HudiScan and the plan-start entry points
+		// check interruption where new work is started instead.
+		auto &io = *static_cast<HudiDuckDBFileIo *>(ctx);
+		auto &snapshot = *io.snapshot;
 		OpenFileInfo info(uri_p);
 		// Overrides validate_external_file_cache. Base files are written once,
 		// so their cached blocks are served without asking the store again. The
@@ -104,10 +224,10 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 			options["last_modified"] = Value::TIMESTAMP(Timestamp::FromEpochMicroSeconds(hinted_modified_us));
 			options["etag"] = Value(string(hinted_tag, hinted_tag_len));
 		}
-		auto fs = CachingFileSystem::Get(*context);
 		auto flags = FileFlags::FILE_FLAGS_READ;
 		flags.SetRequestSizing(RequestSizing::BY_READER);
-		auto handle = fs.OpenFile(QueryContext(*context), info, flags);
+		// No opener passed: the snapshot's OpenerFileSystem pushes it.
+		auto handle = snapshot.caching_fs.OpenFile(info, flags);
 		auto size = handle->GetFileSize();
 		auto last_modified = handle->GetLastModifiedTime();
 		auto version = handle->GetVersionTag();
@@ -278,7 +398,7 @@ shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context,
 		secret_keys.push_back(field.first.c_str());
 		secret_values.push_back(field.second.c_str());
 	}
-	HudiFileIo io {new HudiDuckDBFileIo {context.shared_from_this()}, HudiDuckDBRead, HudiDuckDBRelease};
+	HudiFileIo io {new HudiDuckDBFileIo {make_shared_ptr<HudiIoSnapshot>(context)}, HudiDuckDBRead, HudiDuckDBRelease};
 	HudiTable *table = nullptr;
 	int through_io = 0;
 	// The table owns `io.ctx` from here on, whether or not the open succeeds.

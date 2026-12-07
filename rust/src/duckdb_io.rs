@@ -656,9 +656,14 @@ impl DuckDbObjectStore {
             .uri_of(location)
             .map_err(|e| IoFailure::Other(e.to_string()))?;
         let io = Arc::clone(&self.io);
-        // The engine's read blocks, so it runs on the blocking pool rather than
-        // on a runtime worker.
-        tokio::task::spawn_blocking(move || io.read(&uri, request, hint))
+        // The engine's read blocks, so it runs on a blocking pool rather than
+        // on a runtime worker — and on the engine's own pool, not the
+        // kernel's: the wrappers that await this read hold kernel blocking
+        // threads, and if the read itself needed one of those, both could
+        // starve each other. Nothing in `io.read` awaits, so the engine pool
+        // never waits back on the kernel's.
+        crate::kernel::engine_io()
+            .spawn_blocking(move || io.read(&uri, request, hint))
             .await
             .map_err(|e| IoFailure::Other(e.to_string()))?
     }

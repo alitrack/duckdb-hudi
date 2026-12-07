@@ -439,8 +439,11 @@ static bool ClaimReadAhead(HudiScanGlobalState &global_state, idx_t &slice) {
 	return false;
 }
 
-static void StartReadAhead(HudiScanGlobalState &global_state, HudiScanLocalState &local_state,
-                           const vector<const char *> &columns) {
+static void StartReadAhead(ClientContext &context, HudiScanGlobalState &global_state,
+                           HudiScanLocalState &local_state, const vector<const char *> &columns) {
+	// A killed query opens nothing ahead: the open would be started only for
+	// its handle to be dropped when this scan unwinds.
+	context.InterruptCheck();
 	idx_t slice;
 	if (!ClaimReadAhead(global_state, slice)) {
 		return;
@@ -455,7 +458,11 @@ static void StartReadAhead(HudiScanGlobalState &global_state, HudiScanLocalState
 
 // The next slice is opened ahead after a take, so at most one is pending, and
 // before a blocking open, so the two overlap.
-static bool OpenNextSlice(HudiScanGlobalState &global_state, HudiScanLocalState &local_state) {
+static bool OpenNextSlice(ClientContext &context, HudiScanGlobalState &global_state,
+                          HudiScanLocalState &local_state) {
+	// A killed query stops here, before another blocking open, the way the
+	// scan loop stops between batches.
+	context.InterruptCheck();
 	vector<const char *> columns;
 	for (auto &column : global_state.stream_columns) {
 		columns.push_back(column.c_str());
@@ -466,13 +473,13 @@ static bool OpenNextSlice(HudiScanGlobalState &global_state, HudiScanLocalState 
 		if (hudi_slice_open_take(open->Release(), &stream->arrow_array_stream) != 0) {
 			ThrowHudiError("hudi_scan");
 		}
-		StartReadAhead(global_state, local_state, columns);
+		StartReadAhead(context, global_state, local_state, columns);
 	} else {
 		auto slice = global_state.next_slice.fetch_add(1);
 		if (slice >= global_state.slice_count) {
 			return false;
 		}
-		StartReadAhead(global_state, local_state, columns);
+		StartReadAhead(context, global_state, local_state, columns);
 		if (hudi_plan_slice_stream(global_state.plan->ptr, slice, columns.data(), columns.size(),
 		                           HUDI_SCAN_BATCH_ROWS, &stream->arrow_array_stream) != 0) {
 			ThrowHudiError("hudi_scan");
@@ -506,7 +513,7 @@ static void HudiScan(ClientContext &context, TableFunctionInput &data, DataChunk
 		// while every batch is filtered out; DuckDB's own scan checks the same
 		// way, at duckdb/src/function/table/table_scan.cpp.
 		context.InterruptCheck();
-		if (!local_state.reader.IsOpen() && !OpenNextSlice(global_state, local_state)) {
+		if (!local_state.reader.IsOpen() && !OpenNextSlice(context, global_state, local_state)) {
 			return;
 		}
 		count = local_state.reader.Next(local_state.converted);
