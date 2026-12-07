@@ -266,6 +266,16 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 			SetError(sink, "the query was interrupted");
 			return HUDI_IO_ERROR;
 		}
+		// A table opened under an ephemeral (transaction-scoped) S3 secret reads
+		// through its opening connection, whose transaction secret storage is the
+		// only place the secret is visible. If that connection is gone, the secret
+		// is gone with it: the snapshot read below would fall through to a
+		// database-level credential and silently change the table's identity (or
+		// hit a 403 with the wrong one). Fail closed instead of degrading.
+		if (io.foreground && !context) {
+			SetError(sink, "the connection that opened this table with its ephemeral secret is gone; reopen the table");
+			return HUDI_IO_ERROR;
+		}
 		// No opener passed on the snapshot path: the snapshot's OpenerFileSystem
 		// pushes it.
 		auto handle = context ? CachingFileSystem::Get(*context).OpenFile(QueryContext(*context), info, flags)
