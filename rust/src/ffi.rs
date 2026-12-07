@@ -257,6 +257,25 @@ pub unsafe extern "C" fn hudi_table_schema(
     })
 }
 
+/// The snapshot id (latest completed commit timestamp) of the timeline the
+/// handle was opened at; free the result with `hudi_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_snapshot_id(
+    table: *const HudiTable,
+    out: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        let table = table.as_ref().ok_or("hudi_table_snapshot_id: table is null")?;
+        if out.is_null() {
+            return Err("hudi_table_snapshot_id: out is null".into());
+        }
+        let text = kernel::table_snapshot_id(&table.opened.table);
+        let c = CString::new(text.replace('\0', "\\0")).map_err(|e| format!("hudi: {e}"))?;
+        *out = c.into_raw();
+        Ok(())
+    })
+}
+
 /// `kind` 0: the `hudi_info` summary line; 1: the `hudi_files` listing, one
 /// slice per line. Free the result with `hudi_string_free`.
 #[no_mangle]
@@ -290,7 +309,61 @@ pub unsafe extern "C" fn hudi_string_free(s: *mut c_char) {
 }
 
 /// Hand `reader` to the caller as an `ArrowArrayStream` written into `out`.
+/// Arrow's own FFI conversion `CString::new(...).unwrap()`s field names,
+/// timezones and metadata; a NUL in any of them aborts the host process from
+/// inside the `extern "C"` stream callbacks, where no guard can catch it.
+/// Reject such schemas here and surface an error stream instead.
+fn ensure_ffi_safe_field(field: &arrow::datatypes::Field) -> Result<(), String> {
+    if field.name().contains('\0') {
+        return Err(format!(
+            "hudi: column name contains NUL: {}",
+            field.name().replace('\0', "\\0")
+        ));
+    }
+    if let arrow::datatypes::DataType::Timestamp(_, Some(tz)) = field.data_type() {
+        if tz.contains('\0') {
+            return Err("hudi: timestamp timezone contains NUL".into());
+        }
+    }
+    for (k, v) in field.metadata() {
+        if k.contains('\0') || v.contains('\0') {
+            return Err("hudi: field metadata contains NUL".into());
+        }
+    }
+    match field.data_type() {
+        arrow::datatypes::DataType::Struct(children) => {
+            for child in children {
+                ensure_ffi_safe_field(child)?;
+            }
+        }
+        arrow::datatypes::DataType::List(inner)
+        | arrow::datatypes::DataType::LargeList(inner)
+        | arrow::datatypes::DataType::Map(inner, _) => {
+            ensure_ffi_safe_field(inner)?;
+        }
+        arrow::datatypes::DataType::FixedSizeList(inner, _) => {
+            ensure_ffi_safe_field(inner)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn ensure_ffi_safe_schema(schema: &Schema) -> Result<(), String> {
+    for field in schema.fields() {
+        ensure_ffi_safe_field(field)?;
+    }
+    Ok(())
+}
+
 unsafe fn export_stream(out: *mut std::ffi::c_void, reader: Box<dyn RecordBatchReader + Send>) {
+    if let Err(e) = ensure_ffi_safe_schema(&*reader.schema()) {
+        let err: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            std::iter::once(Err(read_error(e))),
+            Arc::new(Schema::empty()),
+        ));
+        return export_stream(out, err);
+    }
     std::ptr::write(
         out as *mut FFI_ArrowArrayStream,
         FFI_ArrowArrayStream::new(reader),

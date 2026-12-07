@@ -35,6 +35,13 @@ struct HudiScanBindData : public TableFunctionData {
 	string end;
 
 	shared_ptr<HudiTableEntry> table;
+	// The snapshot id and schema fingerprint of the handle this bind data was
+	// planned against (C1-10). Serialize carries both: a deserialize into a
+	// fresh instance can then tell an evolved table apart — a schema
+	// mismatch cannot be planned at all and fails loudly, while a newer
+	// snapshot only means the scan replans fresh with valid predicates.
+	string snapshot_id;
+	string schema_fingerprint;
 	ArrowTableSchema arrow_table;
 	// The column names as DuckDB deduplicated them: what the query and
 // the result schema see. A pair differing only in case is renamed to

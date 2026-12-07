@@ -525,7 +525,13 @@ pub unsafe extern "C" fn hudi_read_sink_set_error(
 ) {
     if let (Some(sink), false) = (sink.as_mut(), message.is_null()) {
         let message = std::slice::from_raw_parts(message as *const u8, len);
-        sink.error = Some(String::from_utf8_lossy(message).into_owned());
+        // The message is length-delimited, so it may carry embedded NULs.
+        // Downstream the error text goes through Arrow's FFI conversion,
+        // which `CString::new(...).unwrap()`s — an embedded NUL there would
+        // abort the host process inside an `extern "C"` callback. Escape
+        // them at the single point of entry instead.
+        let escaped = String::from_utf8_lossy(message).replace('\0', "\\0");
+        sink.error = Some(escaped);
     }
 }
 
@@ -1088,6 +1094,21 @@ pub(crate) mod tests {
         let got = store.get(&Path::from("tmp/t/f")).await.unwrap();
         assert_eq!(got.bytes().await.unwrap().as_ref(), b"abc");
         assert_eq!(*unsafe { &*mock }.uris.lock().unwrap(), vec!["/tmp/t/f"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_embedded_nul_in_an_engine_error_is_escaped() {
+        let mut mock = MockIo::default();
+        mock.errors
+            .insert("s3://bucket/t/broken".into(), "boom\0secret".into());
+        let (store, _) = store_over(mock, "s3://bucket");
+
+        // The error text later passes through Arrow's FFI conversion, which
+        // CString::new(...).unwrap()s — the sink must escape NULs at entry.
+        let err = store.get(&Path::from("t/broken")).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("boom\\0secret"), "{text:?}");
+        assert!(!text.contains('\0'), "{text:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

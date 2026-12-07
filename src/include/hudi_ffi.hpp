@@ -16,6 +16,11 @@ string HudiLastError();
 // absolute against the working directory with `.` and `..` segments resolved.
 string HudiResolveUri(ClientContext &context, const string &uri);
 
+// Single-stage percent-decode of a URI path (`%XY` -> byte). The kernel
+// decodes exactly once, so helpers must too — decoding twice turns an
+// encoded `%2520` into a literal space.
+string HudiDecodeUriPath(const string &path);
+
 struct HudiTableHandle {
 	explicit HudiTableHandle(HudiTable *ptr_p) : ptr(ptr_p) {
 	}

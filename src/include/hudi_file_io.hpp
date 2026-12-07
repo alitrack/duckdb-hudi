@@ -12,6 +12,12 @@ namespace duckdb {
 // routes local paths, for tests.
 bool HudiShouldReadThroughDuckDB(ClientContext &context, const string &uri, const string &hudi_options);
 
+// A non-empty result names the host policy that forbids reading `uri` through
+// the kernel's native object store (`enable_external_access=false`, or a file
+// system in `disabled_filesystems` that the native path would bypass); empty
+// means the native fallback may proceed.
+string HudiNativeIoDenial(ClientContext &context, const string &uri);
+
 // Opens the table at `uri`, reading its files through DuckDB's caching file
 // system on `context`'s connection. Listing stays with hudi-rs, which lists an
 // s3 or s3a table with the credentials, region and endpoint of the DuckDB

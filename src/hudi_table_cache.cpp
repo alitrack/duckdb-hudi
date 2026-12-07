@@ -2,6 +2,7 @@
 
 #include "hudi_file_io.hpp"
 
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -166,6 +167,13 @@ static shared_ptr<HudiTableHandle> OpenTable(ClientContext &context, const strin
 	if (duckdb_file_system) {
 		return HudiOpenWithDuckDBFileSystem(context, uri, hudi_options);
 	}
+	// The native path bypasses the host file system, so the host policy has
+	// to be re-checked here or a disabled file system stays readable through
+	// the kernel's object store.
+	auto denial = HudiNativeIoDenial(context, uri);
+	if (!denial.empty()) {
+		throw PermissionException("hudi_scan: %s", denial);
+	}
 	return HudiTableHandle::Open(uri, hudi_options);
 }
 
@@ -237,7 +245,7 @@ static bool IsHexDigit(char c) {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
-static string DecodeUriPath(const string &path) {
+string HudiDecodeUriPath(const string &path) {
 	string out;
 	out.reserve(path.size());
 	for (size_t i = 0; i < path.size(); i++) {
@@ -255,7 +263,32 @@ static string DecodeUriPath(const string &path) {
 static string KeyUri(const string &uri) {
 	auto result = StringUtil::StartsWith(uri, "file:///") ? uri.substr(7) : uri;
 	if (StringUtil::StartsWith(uri, "file:///")) {
-		result = DecodeUriPath(result);
+		// The kernel parses file URIs as URLs: only the path component is
+		// percent-decoded, the fragment is ignored, a query is kept. Mirror
+		// that here — decoding the whole remainder once merged `t#blue` and
+		// `t%23blue` into one key while the kernel opens two different
+		// directories, so one table's rows could be served for another.
+		auto frag = result.find('#');
+		auto path_end = frag == string::npos ? result.size() : frag;
+		auto query = string();
+		auto quest = result.find('?');
+		if (quest != string::npos && (frag == string::npos || quest < frag)) {
+			query = result.substr(quest, path_end - quest);
+			path_end = quest;
+		}
+		auto decoded = HudiDecodeUriPath(result.substr(0, path_end));
+		// Length-prefix the path so a decoded `?`/`#` inside a directory
+		// name can never splice into the same key as a real query — the
+		// kernel opens different directories for `t%3Fblue` (literal
+		// `t?blue`) and `t?blue` (query on `t`), and `(len, path, query)`
+		// keeps the pair injective.
+		result = std::to_string(decoded.size()) + ":" + decoded + query;
+	} else {
+		// Same prefix for bare paths: a path and the file:// URI that spells
+		// it identically must keep sharing one cache entry (one location,
+		// one snapshot), while a literal `?`/`#` in a bare path can no more
+		// splice into a query than the reverse.
+		result = std::to_string(result.size()) + ":" + result;
 	}
 	while (result.size() > 1 && result.back() == '/') {
 		result.pop_back();
