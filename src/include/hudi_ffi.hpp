@@ -4,6 +4,8 @@
 #include "duckdb.hpp"
 #include "hudi_ffi.h"
 
+#include <atomic>
+
 namespace duckdb {
 
 // The message of the last failed call into the Rust library on this thread.
@@ -41,6 +43,17 @@ struct HudiTableHandle {
 	HudiTable *ptr;
 	// Whether the table reads its files through DuckDB's file system.
 	bool duckdb_file_system = false;
+	// The per-table cancel flag, shared with the read I/O. Flipped by
+	// HudiTableCache::QueryEnd on a cancelled statement so in-flight reads
+	// fail fast instead of running the whole remaining plan.
+	shared_ptr<std::atomic<bool>> io_cancel;
+	// When the table's S3 secret is ephemeral: its reads go through the
+	// connection and run on the statement's own executor thread (foreground,
+	// with planning done synchronously), so none touches the connection from a
+	// pool thread that could race the query thread's logger swap or outlive the
+	// statement. Persistent / no-secret tables stay false (context-free snapshot
+	// read on the engine pool, as before).
+	bool foreground = false;
 };
 
 struct HudiPlanHandle {

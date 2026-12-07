@@ -209,6 +209,15 @@ void HudiTableCache::StartPlan(ClientContext &context, const shared_ptr<HudiTabl
 	if (context.IsInterrupted()) {
 		return;
 	}
+	// A foreground (ephemeral-secret) table reads through the connection, so a
+	// background plan task for it would run those reads from a tokio worker that
+	// could outlive the statement and race the query thread's non-atomic logger
+	// swap. It plans synchronously on the caller (the executor thread, which
+	// CancelTasks drains before the logger swap) instead — EnsurePlan falls
+	// through to a foreground plan.
+	if (entry->handle->foreground) {
+		return;
+	}
 	auto pending = entry->StartPlan(key, query, start);
 	if (!pending.valid()) {
 		return;
@@ -236,7 +245,15 @@ void HudiTableCache::QueryEnd(ClientContext &context) {
 		// harms nothing, so no drain is needed. The next read of the table
 		// plans afresh.
 		for (auto &plan : to_finish) {
-			plan.entry->DropPending(plan.key);
+			auto &entry = plan.entry;
+			// Flip the per-table cancel flag so the table's in-flight reads
+			// fail fast: the read checks it before opening each file (see
+			// HudiDuckDBRead) and stops with an error instead of running the
+			// whole remaining plan.
+			if (entry && entry->handle && entry->handle->io_cancel) {
+				entry->handle->io_cancel->store(true, std::memory_order_release);
+			}
+			entry->DropPending(plan.key);
 		}
 		return;
 	}
@@ -339,6 +356,17 @@ shared_ptr<HudiTableEntry> HudiTableCache::GetEntry(ClientContext &context, cons
 	}
 	auto entry = keep ? GetKept(context, key, uri, hudi_options, duckdb_file_system)
 	                  : make_shared_ptr<HudiTableEntry>(OpenTable(context, uri, hudi_options, duckdb_file_system));
+	// A statement cancelled while the table was open leaves its per-table
+	// cancel flag set (QueryEnd flips it). The next statement that uses this
+	// table must clear it before any read, or every read of the table would
+	// keep failing "the query was interrupted" for the life of the cache
+	// entry. Reached once per statement per table: a later use in the same
+	// statement hits the pin above and returns before getting here, so a
+	// cancel within the statement still fails its in-flight reads; only a
+	// new statement re-arms the table.
+	if (entry && entry->handle && entry->handle->io_cancel) {
+		entry->handle->io_cancel->store(false, std::memory_order_release);
+	}
 	if (query != MAXIMUM_QUERY_ID) {
 		lock_guard<mutex> guard(lock);
 		if (query == pinned_query) {

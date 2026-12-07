@@ -140,4 +140,61 @@ done
 [ "$(( $(date +%s) - start ))" -le "$CAP_CHURN" ] || fail "G2: churn exceeded the wall cap"
 echo "ok G2: 48 sequential open×plan×scan×close sessions inside the cap"
 
+#--- G5: cancel on the DuckDB-fs read path (HudiDuckDBRead) -------------------
+# The groups above read through hudi-rs's native object store, which never
+# reaches the engine's read callback. This one forces the read through DuckDB's
+# file system (the path this batch changes: the io_cancel fast-fail and the
+# foreground/snapshot dispatch in HudiDuckDBRead) and proves it actually
+# enters that path, then runs a cancel-under-load on it.
+# The local fixture is small, so a cross-join with a large range gives the
+# SIGINT a window to land while the scan is running.
+fsread() { # <range>
+  "$DB" -csv -noheader 2>/dev/null <<SQL
+SET hudi_duckdb_file_system_local=true;
+SELECT count(*) FROM read_hudi('$TMP/cow'), range($1);
+SQL
+}
+got="$( "$DB" -csv -noheader 2>&1 <<SQL
+SET hudi_duckdb_file_system_local=true;
+SELECT count(*) FROM read_hudi('$TMP/cow');
+SELECT count(*) FROM hudi_table_cache() WHERE duckdb_file_system;
+SQL
+)" || fail "G5: duckdb-fs session failed: $got"
+[ "$(printf '%s\n' "$got" | sed -n 1p | tr -d '[:space:]')" = "4" ] || fail "G5: duckdb-fs read wrong ($(printf '%s\n' "$got" | sed -n 1p))"
+[ "$(printf '%s\n' "$got" | sed -n 2p | tr -d '[:space:]')" = "1" ] || fail "G5: did not enter the DuckDB-fs read path (duckdb_file_system not true)"
+echo "ok G5a: the local read entered the DuckDB-fs read path (duckdb_file_system=true)"
+
+CAP5=15
+pids5=()
+for i in $(seq 1 8); do
+  "$DB" -csv -noheader -c "SET hudi_duckdb_file_system_local=true; SELECT count(*) FROM read_hudi('$TMP/cow'), range(4000000);" >/dev/null 2>&1 &
+  pids5+=("$!")
+done
+sleep 0.3
+for i in 1 3 5 7; do
+  kill -INT "${pids5[$((i - 1))]}" 2>/dev/null || true
+done
+start="$(date +%s)"
+for pid in "${pids5[@]}"; do
+  waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 0.2
+    waited=$((waited + 1))
+    if [ $((waited * 200)) -ge $((CAP5 * 1000)) ]; then
+      kill -9 "$pid" 2>/dev/null || true
+      fail "G5: a duckdb-fs reader outlived the ${CAP5}s cancel cap"
+    fi
+  done
+done
+[ "$(( $(date +%s) - start ))" -le "$CAP5" ] || fail "G5: duckdb-fs cancel exceeded the wall cap"
+got="$( "$DB" -csv -noheader 2>&1 <<SQL
+SET hudi_duckdb_file_system_local=true;
+SELECT count(*) FROM read_hudi('$TMP/cow');
+SELECT count(*) FROM hudi_table_cache() WHERE running_plans > 0;
+SQL
+)" || fail "G5: surviving duckdb-fs reader failed: $got"
+[ "$(printf '%s\n' "$got" | sed -n 1p | tr -d '[:space:]')" = "4" ] || fail "G5: surviving reader read wrong rows ($(printf '%s\n' "$got" | sed -n 1p))"
+[ "$(printf '%s\n' "$got" | sed -n 2p | tr -d '[:space:]')" = "0" ] || fail "G5: running plans left in the surviving duckdb-fs session"
+echo "ok G5: cancel on the DuckDB-fs read path is bounded; a neighbour still reads correctly"
+
 echo "concurrency gate: ALL PASS"

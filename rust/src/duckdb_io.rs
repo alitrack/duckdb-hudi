@@ -63,6 +63,13 @@ pub struct HudiFileIo {
     pub ctx: *mut c_void,
     pub read: Option<HudiReadFn>,
     pub release: Option<HudiReleaseFn>,
+    /// When true, `read` runs on the thread that is driving the read (the
+    /// statement's own executor thread) rather than on the engine's blocking
+    /// pool: a table whose S3 secret is ephemeral reads through the
+    /// connection, and that read must not run on a pool thread that could
+    /// outlive the statement's teardown (and so race the query thread's
+    /// non-atomic logger swap).
+    pub foreground: bool,
 }
 
 /// Owns the engine's context and releases it on drop.
@@ -73,6 +80,9 @@ pub struct FileIo {
     /// The fields of the S3 secret the engine reads the table with, by name;
     /// empty when the engine passed none.
     secret: Vec<(String, String)>,
+    /// Run `read` on the driving thread instead of the engine's blocking pool
+    /// (see `HudiFileIo::foreground`).
+    foreground: bool,
 }
 
 // The callbacks are thread-safe by contract, and the context is only passed
@@ -89,6 +99,7 @@ impl FileIo {
             read: io.read.unwrap_or(noop_read),
             release: io.release,
             secret: Vec::new(),
+            foreground: io.foreground,
         };
         if io.read.is_none() {
             return Err("hudi: the file I/O has no read callback".into());
@@ -656,6 +667,16 @@ impl DuckDbObjectStore {
             .uri_of(location)
             .map_err(|e| IoFailure::Other(e.to_string()))?;
         let io = Arc::clone(&self.io);
+        if io.foreground {
+            // A foreground read runs on the thread that is driving this
+            // future (the statement's own executor thread, via block_on)
+            // instead of on a pool: it touches the connection, and must not
+            // run on a pool thread that could outlive the statement's
+            // teardown (and race the query thread's non-atomic logger swap)
+            // or the query itself. It is a synchronous C call, so it only
+            // blocks the driving thread until the read completes.
+            return io.read(&uri, request, hint);
+        }
         // The engine's read blocks, so it runs on a blocking pool rather than
         // on a runtime worker — and on the engine's own pool, not the
         // kernel's: the wrappers that await this read hold kernel blocking
@@ -993,6 +1014,7 @@ pub(crate) mod tests {
                 ctx: ptr as *mut c_void,
                 read: Some(mock_read),
                 release: Some(mock_release),
+                foreground: false,
             },
             ptr,
         )
