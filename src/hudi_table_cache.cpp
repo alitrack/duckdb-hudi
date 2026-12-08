@@ -364,6 +364,15 @@ shared_ptr<HudiTableEntry> HudiTableCache::GetEntry(ClientContext &context, cons
 	// statement hits the pin above and returns before getting here, so a
 	// cancel within the statement still fails its in-flight reads; only a
 	// new statement re-arms the table.
+	// No race with the flip: this cache is per-ClientContext (it is created
+	// via context.registered_state, a per-connection member) and one
+	// ClientContext runs one statement at a time, so this clear and the
+	// QueryEnd flip both run on the statement's own query thread, strictly
+	// serialized. The only other threads that touch the flag are the pool
+	// threads that do the table's reads, and they only read it (an atomic
+	// load, to fail fast); a read that loses the race simply completes the
+	// one file open it started, on the context-free snapshot, and its result
+	// is discarded. No write-vs-write ordering is possible.
 	if (entry && entry->handle && entry->handle->io_cancel) {
 		entry->handle->io_cancel->store(false, std::memory_order_release);
 	}

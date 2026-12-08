@@ -272,6 +272,11 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 		// is gone with it: the snapshot read below would fall through to a
 		// database-level credential and silently change the table's identity (or
 		// hit a 403 with the wrong one). Fail closed instead of degrading.
+		// The weak ref expiring is exactly the connection closing: a
+		// ClientContext is deterministically owned by a shared_ptr (no GC),
+		// so lock() returning null means it was destroyed, which only happens
+		// when the connection that owned it goes away — there is no
+		// half-dead state to distinguish.
 		if (io.foreground && !context) {
 			SetError(sink, "the connection that opened this table with its ephemeral secret is gone; reopen the table");
 			return HUDI_IO_ERROR;
