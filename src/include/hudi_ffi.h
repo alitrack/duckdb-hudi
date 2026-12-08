@@ -67,6 +67,12 @@ typedef struct HudiFileIo {
 	void *ctx;
 	int (*read)(void *ctx, const char *uri, HudiReadSink *sink);
 	void (*release)(void *ctx);
+	// When true, `read` runs on the thread that is driving the read (the
+	// statement's own executor thread) instead of on a pool: a table whose S3
+	// secret is ephemeral reads through the connection, and that read must not
+	// run on a pool thread that could outlive the statement's teardown (and so
+	// race the non-atomic logger swap). 1 = foreground (inline on the driver).
+	bool foreground;
 } HudiFileIo;
 
 // Returns 1 and sets `offset`, `len` and `buf` when `len` bytes of the file

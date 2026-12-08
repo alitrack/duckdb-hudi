@@ -204,6 +204,20 @@ void HudiTableCache::StartPlan(ClientContext &context, const shared_ptr<HudiTabl
 	if (query == MAXIMUM_QUERY_ID) {
 		return;
 	}
+	// A cancelled statement starts nothing: QueryEnd would only drop it, and
+	// its kernel task would run reads that no reader waits for.
+	if (context.IsInterrupted()) {
+		return;
+	}
+	// A foreground (ephemeral-secret) table reads through the connection, so a
+	// background plan task for it would run those reads from a tokio worker that
+	// could outlive the statement and race the query thread's non-atomic logger
+	// swap. It plans synchronously on the caller (the executor thread, which
+	// CancelTasks drains before the logger swap) instead — EnsurePlan falls
+	// through to a foreground plan.
+	if (entry->handle->foreground) {
+		return;
+	}
 	auto pending = entry->StartPlan(key, query, start);
 	if (!pending.valid()) {
 		return;
@@ -215,12 +229,33 @@ void HudiTableCache::StartPlan(ClientContext &context, const shared_ptr<HudiTabl
 
 void HudiTableCache::QueryEnd(ClientContext &context) {
 	vector<StartedPlan> to_finish;
+	auto interrupted = context.IsInterrupted();
 	{
 		lock_guard<mutex> guard(lock);
 		pinned.clear();
 		pinned_query = MAXIMUM_QUERY_ID;
 		to_finish = std::move(started);
 		started.clear();
+	}
+	if (interrupted) {
+		// A cancelled statement does not wait for its background plans.
+		// Dropping the future releases the kernel's plan handle, which stops
+		// the plan at its next await point; a read already past its await
+		// points runs on the context-free I/O snapshot (hudi_file_io) and
+		// harms nothing, so no drain is needed. The next read of the table
+		// plans afresh.
+		for (auto &plan : to_finish) {
+			auto &entry = plan.entry;
+			// Flip the per-table cancel flag so the table's in-flight reads
+			// fail fast: the read checks it before opening each file (see
+			// HudiDuckDBRead) and stops with an error instead of running the
+			// whole remaining plan.
+			if (entry && entry->handle && entry->handle->io_cancel) {
+				entry->handle->io_cancel->store(true, std::memory_order_release);
+			}
+			entry->DropPending(plan.key);
+		}
+		return;
 	}
 	// A plan nobody took (a statement that failed before its scan started, a
 	// pushdown pass whose filters a later pass extended) still reads storage,
@@ -321,6 +356,26 @@ shared_ptr<HudiTableEntry> HudiTableCache::GetEntry(ClientContext &context, cons
 	}
 	auto entry = keep ? GetKept(context, key, uri, hudi_options, duckdb_file_system)
 	                  : make_shared_ptr<HudiTableEntry>(OpenTable(context, uri, hudi_options, duckdb_file_system));
+	// A statement cancelled while the table was open leaves its per-table
+	// cancel flag set (QueryEnd flips it). The next statement that uses this
+	// table must clear it before any read, or every read of the table would
+	// keep failing "the query was interrupted" for the life of the cache
+	// entry. Reached once per statement per table: a later use in the same
+	// statement hits the pin above and returns before getting here, so a
+	// cancel within the statement still fails its in-flight reads; only a
+	// new statement re-arms the table.
+	// No race with the flip: this cache is per-ClientContext (it is created
+	// via context.registered_state, a per-connection member) and one
+	// ClientContext runs one statement at a time, so this clear and the
+	// QueryEnd flip both run on the statement's own query thread, strictly
+	// serialized. The only other threads that touch the flag are the pool
+	// threads that do the table's reads, and they only read it (an atomic
+	// load, to fail fast); a read that loses the race simply completes the
+	// one file open it started, on the context-free snapshot, and its result
+	// is discarded. No write-vs-write ordering is possible.
+	if (entry && entry->handle && entry->handle->io_cancel) {
+		entry->handle->io_cancel->store(false, std::memory_order_release);
+	}
 	if (query != MAXIMUM_QUERY_ID) {
 		lock_guard<mutex> guard(lock);
 		if (query == pinned_query) {

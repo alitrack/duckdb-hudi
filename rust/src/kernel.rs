@@ -47,6 +47,25 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// Blocking pool dedicated to the engine's leaf reads. The open and planning
+/// wrappers block kernel blocking-pool threads awaiting these reads, so both
+/// kinds of work once shared one bounded pool and could starve each other
+/// (the C1-6 ring). A read never awaits back into the kernel runtime — it is
+/// a synchronous C++ call — so this pool breaks that ring: its threads only
+/// ever run reads.
+static ENGINE_IO: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+pub fn engine_io() -> &'static tokio::runtime::Runtime {
+    ENGINE_IO.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(64)
+            .enable_all()
+            .build()
+            .expect("failed to build engine I/O runtime")
+    })
+}
+
 /// Parsed `read_hudi` arguments (positional + named), used to build the kernel's
 /// `ReadOptions` and to open the table with any cloud/storage credentials.
 #[derive(Clone, Debug, Default)]
@@ -1482,6 +1501,26 @@ pub(crate) mod tests {
 
     fn total_rows(batches: &[RecordBatch]) -> u64 {
         batches.iter().map(|b| b.num_rows() as u64).sum()
+    }
+
+    #[test]
+    fn engine_io_is_distinct_from_the_kernel_pool() {
+        // The engine's leaf reads and the kernel wrappers that await them
+        // must not share blocking threads (C1-6): threads belong to one
+        // runtime's pool, and thread ids are never reused, so disjointness
+        // across many tasks shows the two runtimes are separate pools.
+        let mut kernel_threads = std::collections::HashSet::new();
+        let mut engine_threads = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let k = runtime().spawn_blocking(|| std::thread::current().id());
+            kernel_threads.insert(runtime().block_on(k).expect("kernel blocking task"));
+            let e = engine_io().spawn_blocking(|| std::thread::current().id());
+            engine_threads.insert(runtime().block_on(e).expect("engine blocking task"));
+        }
+        assert!(
+            kernel_threads.is_disjoint(&engine_threads),
+            "a thread ran work for both pools: kernel={kernel_threads:?} engine={engine_threads:?}"
+        );
     }
 
     #[test]

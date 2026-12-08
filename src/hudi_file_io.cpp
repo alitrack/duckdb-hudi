@@ -1,26 +1,178 @@
 #include "hudi_file_io.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/opener_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/http/http_util.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/setting_info.hpp"
 #include "duckdb/storage/external_file_cache/caching_file_system.hpp"
 
+#include <atomic>
 #include <cerrno>
 
 namespace duckdb {
 
+// A FileOpener answering from a bind-time settings snapshot and from
+// database-level state only. `TryGetClientContext` is deliberately null and
+// `GetLogger` deliberately serves the database's logger: a background read
+// must not reach the connection that opened its table, whose logger DuckDB
+// replaces (non-atomically) before the statement's work is re-joined.
+class HudiSnapshotOpener : public FileOpener {
+public:
+	HudiSnapshotOpener(ClientContext &context, shared_ptr<DatabaseInstance> db_p) : db(std::move(db_p)) {
+		// The bind-time merged view of every registered setting, client
+		// overrides included. A `SET` after the table was opened is not seen
+		// by its reads, which run on what the open captured; secrets are
+		// deliberately not captured here — the file systems resolve them live
+		// through TryGetSecretManager, which reaches the database's secret
+		// manager and keeps the path-scoped matching a foreground read gets.
+		// The snapshot now also covers extension-registered settings (httpfs's
+		// s3_endpoint, s3_use_ssl, s3_url_style, http_timeout, http_proxy, ...):
+		// they live in the database config's extension settings, not in the
+		// built-in options that DBConfig::GetOptionNames() returns.
+		auto &config = DBConfig::GetConfig(*db);
+		auto capture = [this, &context](const Identifier &name) {
+			Value value;
+			auto lookup = context.TryGetCurrentSetting(name, value);
+			if (lookup && !value.IsNull()) {
+				settings.emplace(name.GetIdentifierName(), SnapshotSetting {std::move(value), lookup.GetScope()});
+			}
+		};
+		for (auto &name : DBConfig::GetOptionNames()) {
+			capture(name);
+		}
+		for (auto &kv : config.GetExtensionSettings()) {
+			capture(kv.first);
+		}
+	}
+
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result) override {
+		auto entry = settings.find(key.GetIdentifierName());
+		if (entry == settings.end()) {
+			// Unset here is what an unset setting is to a foreground read:
+			// the file system applies its default.
+			return SettingLookupResult();
+		}
+		result = entry->second.value;
+		return SettingLookupResult(entry->second.scope);
+	}
+
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result, FileOpenerInfo &info) override {
+		return TryGetCurrentSetting(key, result);
+	}
+
+	optional_ptr<ClientContext> TryGetClientContext() override {
+		return nullptr;
+	}
+
+	optional_ptr<DatabaseInstance> TryGetDatabase() override {
+		return db.get();
+	}
+
+	HTTPUtil &GetHTTPUtil() override {
+		return HTTPUtil::Get(*db);
+	}
+
+	Logger &GetLogger() const override {
+		return Logger::Get(*db);
+	}
+
+private:
+	struct SnapshotSetting {
+		Value value;
+		SettingScope scope;
+	};
+
+	shared_ptr<DatabaseInstance> db;
+	case_insensitive_map_t<SnapshotSetting> settings;
+};
+
+// The snapshot's file system: the database's raw file system (the same one
+// DatabaseFileSystem wraps) with the snapshot's opener pushed into every
+// call, exactly the way the connection's ClientFileSystem pushes the
+// connection's opener. An OpenerFileSystem takes no explicit opener — its
+// own is pushed automatically — so background reads open files without
+// passing one down.
+class HudiSnapshotFileSystem : public OpenerFileSystem {
+public:
+	HudiSnapshotFileSystem(FileSystem &fs_p, shared_ptr<HudiSnapshotOpener> opener_p)
+	    : fs(fs_p), opener(std::move(opener_p)) {
+	}
+
+	FileSystem &GetFileSystem() const override {
+		return fs;
+	}
+
+	optional_ptr<FileOpener> GetOpener() const override {
+		return opener.get();
+	}
+
+private:
+	FileSystem &fs;
+	shared_ptr<HudiSnapshotOpener> opener;
+};
+
+// The I/O capability a background read uses, built once on the thread that
+// opened the table and immutable afterwards. Nothing here reaches a
+// ClientContext: DuckDB tears a statement's client state down (logger swap
+// included) before `QueryEnd` re-joins its work, so a read that touched the
+// context there would race that teardown. Reads instead hold the database
+// itself: 8d78114 has no separate database shutdown — destroying
+// DatabaseInstance is the shutdown — so the shared reference below postpones
+// it until the last read is done, and every database-level thing a read
+// touches (secret manager, HTTP util, file system registry, external file
+// cache, global settings) lives that long with it.
+struct HudiIoSnapshot {
+	explicit HudiIoSnapshot(ClientContext &context)
+	    : db(context.db), opener(make_shared_ptr<HudiSnapshotOpener>(context, db)),
+	      snapshot_fs(make_shared_ptr<HudiSnapshotFileSystem>(*DBConfig::GetConfig(*db).file_system, opener)),
+	      caching_fs(*snapshot_fs, *db) {
+	}
+
+	shared_ptr<DatabaseInstance> db;
+	shared_ptr<HudiSnapshotOpener> opener;
+	shared_ptr<HudiSnapshotFileSystem> snapshot_fs;
+	CachingFileSystem caching_fs;
+};
+
 struct HudiDuckDBFileIo {
-	// Weak, so a table kept past its connection fails its reads instead of
-	// reaching a destroyed context.
+	// When the table's S3 secret is ephemeral (TEMPORARY/TRANSACTION/DEFAULT,
+	// i.e. stored in the opening connection's transaction), the read must go
+	// through that connection — its transaction secret storage is the only
+	// place the secret is visible. Weak, so a table outliving its connection
+	// falls through to the snapshot read instead of reaching a destroyed
+	// context. Null for persistent / no-secret tables.
 	weak_ptr<ClientContext> context;
+	// The per-table cancel flag, shared with the handle that opened the table.
+	// Set when the statement that opened the table is cancelled (QueryEnd),
+	// checked before every read so a cancelled statement's in-flight reads fail
+	// fast instead of running to the end of the whole plan.
+	shared_ptr<std::atomic<bool>> io_cancel;
+	// When the read goes through the connection (ephemeral secret), it runs on
+	// the thread driving the read (the statement's own executor thread) instead
+	// of on the engine's blocking pool: a pool-thread read of the connection
+	// would race the query thread's non-atomic logger swap (the v1 race this
+	// batch exists to eliminate) and a background plan task could outlive the
+	// statement. Persistent / no-secret tables stay false (engine pool).
+	bool foreground;
+	// The table owns the snapshot for as long as it owns this io, and the
+	// kernel's tasks using them outlive neither: a read running past its
+	// statement (a cancelled query's trailing engine read, say) holds the
+	// snapshot, not the connection, and needs no drain to be safe.
+	shared_ptr<HudiIoSnapshot> snapshot;
 };
 
 static void SetError(HudiReadSink *sink, const string &message) {
@@ -69,12 +221,15 @@ static int FailureStatus(const ErrorData &error) {
 
 static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 	try {
-		auto context = static_cast<HudiDuckDBFileIo *>(ctx)->context.lock();
-		if (!context) {
-			SetError(sink, "the connection that opened the table is closed");
-			return HUDI_IO_ERROR;
-		}
-		if (context->IsInterrupted()) {
+		// The read is context-free when the table's secret is persistent: the
+		// snapshot alone answers for it, and a read of a cancelled query fails
+		// fast on the io_cancel flag checked below instead of touching the
+		// connection at all. When the secret is ephemeral the read goes through
+		// the connection that opened the table — its transaction secret storage
+		// is the only place the secret is visible — and checks whether that
+		// query was interrupted, as a foreground read does.
+		auto &io = *static_cast<HudiDuckDBFileIo *>(ctx);
+		if (io.io_cancel && io.io_cancel->load(std::memory_order_acquire)) {
 			SetError(sink, "the query was interrupted");
 			return HUDI_IO_ERROR;
 		}
@@ -104,10 +259,32 @@ static int HudiDuckDBRead(void *ctx, const char *uri_p, HudiReadSink *sink) {
 			options["last_modified"] = Value::TIMESTAMP(Timestamp::FromEpochMicroSeconds(hinted_modified_us));
 			options["etag"] = Value(string(hinted_tag, hinted_tag_len));
 		}
-		auto fs = CachingFileSystem::Get(*context);
 		auto flags = FileFlags::FILE_FLAGS_READ;
 		flags.SetRequestSizing(RequestSizing::BY_READER);
-		auto handle = fs.OpenFile(QueryContext(*context), info, flags);
+		auto context = io.context.lock();
+		if (context && context->IsInterrupted()) {
+			SetError(sink, "the query was interrupted");
+			return HUDI_IO_ERROR;
+		}
+		// A table opened under an ephemeral (transaction-scoped) S3 secret reads
+		// through its opening connection, whose transaction secret storage is the
+		// only place the secret is visible. If that connection is gone, the secret
+		// is gone with it: the snapshot read below would fall through to a
+		// database-level credential and silently change the table's identity (or
+		// hit a 403 with the wrong one). Fail closed instead of degrading.
+		// The weak ref expiring is exactly the connection closing: a
+		// ClientContext is deterministically owned by a shared_ptr (no GC),
+		// so lock() returning null means it was destroyed, which only happens
+		// when the connection that owned it goes away — there is no
+		// half-dead state to distinguish.
+		if (io.foreground && !context) {
+			SetError(sink, "the connection that opened this table with its ephemeral secret is gone; reopen the table");
+			return HUDI_IO_ERROR;
+		}
+		// No opener passed on the snapshot path: the snapshot's OpenerFileSystem
+		// pushes it.
+		auto handle = context ? CachingFileSystem::Get(*context).OpenFile(QueryContext(*context), info, flags)
+		                      : io.snapshot->caching_fs.OpenFile(info, flags);
 		auto size = handle->GetFileSize();
 		auto last_modified = handle->GetLastModifiedTime();
 		auto version = handle->GetVersionTag();
@@ -232,7 +409,8 @@ bool HudiShouldReadThroughDuckDB(ClientContext &context, const string &uri, cons
 // The fields of the S3 secret DuckDB reads the files under `uri` with, each
 // read as httpfs reads it (the secret's value, else the matching s3_*
 // setting), empty when unset. Empty for a scheme other than s3 and s3a.
-static vector<pair<string, string>> S3SecretFields(ClientContext &context, const string &uri) {
+static vector<pair<string, string>> S3SecretFields(ClientContext &context, const string &uri,
+	                                                 SecretPersistType *persist_type = nullptr) {
 	vector<pair<string, string>> fields;
 	auto secret_type = SecretTypeOf(uri);
 	if (!secret_type || string(secret_type) != "s3") {
@@ -253,6 +431,9 @@ static vector<pair<string, string>> S3SecretFields(ClientContext &context, const
 	if (!match.HasMatch()) {
 		return fields;
 	}
+	if (persist_type) {
+		*persist_type = match.secret_entry->persist_type;
+	}
 	auto secret = dynamic_cast<const KeyValueSecret *>(&match.GetSecret());
 	if (!secret) {
 		return fields;
@@ -271,14 +452,21 @@ static vector<pair<string, string>> S3SecretFields(ClientContext &context, const
 
 shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context, const string &uri,
                                                          const string &hudi_options) {
-	auto secret = S3SecretFields(context, uri);
+	SecretPersistType persist_type = SecretPersistType::PERSISTENT;
+	auto secret = S3SecretFields(context, uri, &persist_type);
+	bool ephemeral = persist_type != SecretPersistType::PERSISTENT;
 	vector<const char *> secret_keys;
 	vector<const char *> secret_values;
 	for (auto &field : secret) {
 		secret_keys.push_back(field.first.c_str());
 		secret_values.push_back(field.second.c_str());
 	}
-	HudiFileIo io {new HudiDuckDBFileIo {context.shared_from_this()}, HudiDuckDBRead, HudiDuckDBRelease};
+	auto *file_io = new HudiDuckDBFileIo {
+		/* context */    (ephemeral ? weak_ptr<ClientContext>(context.shared_from_this()) : weak_ptr<ClientContext>()),
+		/* io_cancel */  make_shared_ptr<std::atomic<bool>>(false),
+		/* foreground */ ephemeral,
+		/* snapshot */   make_shared_ptr<HudiIoSnapshot>(context)};
+	HudiFileIo io {file_io, HudiDuckDBRead, HudiDuckDBRelease, ephemeral};
 	HudiTable *table = nullptr;
 	int through_io = 0;
 	// The table owns `io.ctx` from here on, whether or not the open succeeds.
@@ -288,6 +476,14 @@ shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context,
 	}
 	auto handle = make_shared_ptr<HudiTableHandle>(table);
 	handle->duckdb_file_system = through_io != 0;
+	if (handle->duckdb_file_system) {
+		handle->io_cancel = file_io->io_cancel;
+		// An ephemeral-secret table read through the connection must also plan
+		// synchronously (no background tokio plan task), so every read it does
+		// runs on the statement's executor thread, which CancelTasks drains
+		// before the query thread swaps its logger.
+		handle->foreground = ephemeral;
+	}
 	if (!handle->duckdb_file_system) {
 		// The open fell back to hudi-rs's own I/O. That fallback is the
 		// documented escape hatch for a refused DuckDB file system, but the

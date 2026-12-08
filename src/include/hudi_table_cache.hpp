@@ -36,6 +36,10 @@ public:
 	// Waits for `pending`, a plan StartPlan began for `key`, and keeps it as a
 	// finished plan, or drops it if it failed.
 	void FinishPlan(const string &key, const HudiPlanFuture &pending);
+	// Drops the plan still being made for `key`, if any: QueryEnd's cancel
+	// path uses this instead of waiting, and dropping the futures releases
+	// the kernel's handles, which stop their plans at await points.
+	void DropPending(const string &key);
 	idx_t PlanCount();
 	// The kept plans still being made.
 	idx_t RunningPlanCount();
@@ -57,7 +61,6 @@ private:
 	};
 
 	KeptPlan *FindPlan(const string &key);
-	void DropPending(const string &key);
 	shared_ptr<HudiPlanHandle> Keep(const string &key, shared_ptr<HudiPlanHandle> plan);
 	void Fill(KeptPlan &kept, shared_ptr<HudiPlanHandle> plan, idx_t slices);
 	void EvictPlans();
