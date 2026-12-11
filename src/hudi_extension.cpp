@@ -2,6 +2,7 @@
 
 #include "hudi_extension.hpp"
 
+#include "hudi_copy.hpp"
 #include "hudi_metadata.hpp"
 #include "hudi_scan.hpp"
 #include "hudi_table_cache.hpp"
@@ -12,6 +13,7 @@
 namespace duckdb {
 
 static void LoadInternal(ExtensionLoader &loader) {
+	loader.RegisterFunction(HudiCopyFunction());
 		auto scan = HudiReadFunction();
 	loader.RegisterFunction(scan);
 	scan.SetName("read_hudi");

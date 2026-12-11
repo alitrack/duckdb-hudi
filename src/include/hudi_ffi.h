@@ -11,6 +11,7 @@ extern "C" {
 #endif
 
 struct ArrowSchema;
+struct ArrowArray;
 struct ArrowArrayStream;
 
 typedef struct HudiTable HudiTable;
@@ -91,6 +92,10 @@ int hudi_read_sink_hint(const HudiReadSink *sink, uint64_t *size, int64_t *last_
 void hudi_read_sink_set_error(HudiReadSink *sink, const char *message, size_t len);
 
 const char *hudi_last_error(void);
+
+// Append one batch as one commit. Borrows the schema and takes ownership of the array
+// if it imports it. The caller releases the array if its release callback is still set.
+int hudi_table_append(const char *path, const struct ArrowSchema *schema, struct ArrowArray *array);
 
 int hudi_table_open(const char *uri, const char *hudi_options, HudiTable **out);
 // Takes ownership of `io->ctx` whether or not the open succeeds. When `io`

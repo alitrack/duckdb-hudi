@@ -14,6 +14,7 @@ include_directories(src/include)
 
 set(EXTENSION_SOURCES
     src/hudi_extension.cpp
+    src/hudi_copy.cpp
     src/hudi_arrow_stream.cpp
     src/hudi_file_io.cpp
     src/hudi_filter.cpp
