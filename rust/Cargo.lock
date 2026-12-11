@@ -1573,6 +1573,7 @@ name = "duckdb-hudi"
 version = "0.3.0"
 dependencies = [
  "arrow",
+ "arrow-avro",
  "arrow-cast",
  "async-trait",
  "bytes",
@@ -1580,6 +1581,7 @@ dependencies = [
  "hudi",
  "liblzma-sys",
  "parquet",
+ "tempfile",
  "tokio",
  "url",
 ]

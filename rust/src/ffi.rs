@@ -20,7 +20,7 @@ use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use futures::future::{AbortHandle, Aborted};
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{BoxStream, Fuse, StreamExt};
 use futures::FutureExt;
 use hudi::table::ReadOptions;
 use tokio::sync::Semaphore;
@@ -111,15 +111,17 @@ unsafe fn read_secret_fields(
         .collect()
 }
 
-/// Append a DuckDB Arrow batch to an existing local or S3 Hudi table.
+/// Apply a DuckDB Arrow batch to an existing local or S3 Hudi table.
 #[no_mangle]
-pub unsafe extern "C" fn hudi_table_append(
+pub unsafe extern "C" fn hudi_table_write(
     path: *const c_char,
     secret_keys: *const *const c_char,
     secret_values: *const *const c_char,
     secret_count: usize,
     schema: *const FFI_ArrowSchema,
     array: *mut FFI_ArrowArray,
+    operation: i32,
+    expected_snapshot: *const c_char,
 ) -> i32 {
     guarded(|| {
         let path = required_str(path, "table path")?;
@@ -132,7 +134,68 @@ pub unsafe extern "C" fn hudi_table_append(
         let data = from_ffi(FFI_ArrowArray::from_raw(array), schema).map_err(|e| e.to_string())?;
         let batch = RecordBatch::try_new(schema_ref, StructArray::from(data).columns().to_vec())
             .map_err(|e| e.to_string())?;
-        kernel::append_table(path, &secret, batch)
+        kernel::write_table(
+            path,
+            &secret,
+            batch,
+            operation,
+            optional_string(expected_snapshot, "expected snapshot")?,
+        )
+    })
+}
+
+/// Create a local table, optionally with the first batch of rows.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_create(
+    path: *const c_char,
+    key: *const c_char,
+    merge_on_read: bool,
+    schema: *const FFI_ArrowSchema,
+    array: *mut FFI_ArrowArray,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let key = required_str(key, "record key")?;
+        let schema = schema.as_ref().ok_or("missing Arrow schema")?;
+        let schema_ref = Arc::new(Schema::try_from(schema).map_err(|e| e.to_string())?);
+        let rows = if array.is_null() {
+            None
+        } else {
+            let data =
+                from_ffi(FFI_ArrowArray::from_raw(array), schema).map_err(|e| e.to_string())?;
+            Some(
+                RecordBatch::try_new(
+                    schema_ref.clone(),
+                    StructArray::from(data).columns().to_vec(),
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        };
+        kernel::create_local_table(path, key, merge_on_read, &schema_ref, rows)
+    })
+}
+
+/// Remove a local Hudi table owned by DuckDB.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_drop(path: *const c_char) -> i32 {
+    guarded(|| kernel::drop_local_table(required_str(path, "table path")?))
+}
+
+/// Run one Hudi table compaction, returning the number of compacted groups.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_compact(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+    file_groups: *mut u64,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let out = file_groups.as_mut().ok_or("missing compaction output")?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        *out = kernel::compact_table(path, &secret)?;
+        Ok(())
     })
 }
 
@@ -304,6 +367,27 @@ pub unsafe extern "C" fn hudi_table_snapshot_id(
         let text = kernel::table_snapshot_id(&table.opened.table);
         let c = CString::new(text.replace('\0', "\\0")).map_err(|e| format!("hudi: {e}"))?;
         *out = c.into_raw();
+        Ok(())
+    })
+}
+
+/// Fetch the record key and ordering fields for a writable Hudi attachment.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_write_layout(
+    table: *const HudiTable,
+    record_key: *mut *mut c_char,
+    ordering_fields: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        let table = table.as_ref().ok_or("missing Hudi table")?;
+        if record_key.is_null() || ordering_fields.is_null() {
+            return Err("missing Hudi write layout outputs".to_string());
+        }
+        let (key, ordering) = kernel::write_layout(&table.opened.table)?;
+        let key = CString::new(key).map_err(|e| e.to_string())?;
+        let ordering = CString::new(ordering).map_err(|e| e.to_string())?;
+        *record_key = key.into_raw();
+        *ordering_fields = ordering.into_raw();
         Ok(())
     })
 }
@@ -809,7 +893,7 @@ type SliceStream = BoxStream<'static, hudi::error::Result<RecordBatch>>;
 /// so the stream's schema reports those encodings before any batch is handed
 /// out, and later batches are cast to the same schema.
 struct SliceBatchReader {
-    stream: SliceStream,
+    stream: Fuse<SliceStream>,
     schema: SchemaRef,
     pending: Option<Result<RecordBatch, ArrowError>>,
 }
@@ -828,7 +912,8 @@ impl SliceBatchReader {
         Ok(Self::from_stream(stream, projected).await)
     }
 
-    async fn from_stream(mut stream: SliceStream, projected: SchemaRef) -> Self {
+    async fn from_stream(stream: SliceStream, projected: SchemaRef) -> Self {
+        let mut stream = stream.fuse();
         let first = match std::panic::AssertUnwindSafe(stream.next())
             .catch_unwind()
             .await
@@ -861,7 +946,7 @@ impl SliceBatchReader {
     }
 
     fn pull(
-        stream: &mut SliceStream,
+        stream: &mut Fuse<SliceStream>,
         schema: &SchemaRef,
         keep_encodings: bool,
     ) -> Option<Result<RecordBatch, ArrowError>> {

@@ -1,6 +1,6 @@
 # duckdb-hudi
 
-Read and append to [Apache Hudi](https://hudi.apache.org/) tables in DuckDB through the
+Read and write [Apache Hudi](https://hudi.apache.org/) tables in DuckDB through the
 [hudi-rs](https://github.com/apache/hudi-rs) kernel.
 
 The extension is a C++ DuckDB extension (`src/`) over a Rust static library
@@ -108,8 +108,59 @@ object read, list, put and delete permissions for the table.
 
 Use autocommit and one writer per table across clients. Concurrent COPYs of
 the same target in one DuckDB process are rejected. Each statement accepts
-up to 100,000 rows and 64 MiB of Arrow data. Table creation, upserts and
-deletion are outside this entry point.
+up to 100,000 rows and 64 MiB of Arrow data. COPY always appends.
+
+## SQL mutations and maintenance
+
+Attach an existing unpartitioned Hudi v8/v9 table with a single record key
+and populated metadata fields. The attachment exposes one table,
+`main.records`. The same local or S3 path can still be read with
+`hudi_scan`, including time travel.
+
+```sql
+ATTACH 's3://warehouse/events' AS events (TYPE hudi);
+INSERT INTO events.main.records VALUES (101, 'new');
+UPDATE events.main.records SET label = 'processed' WHERE id = 101;
+DELETE FROM events.main.records WHERE id = 101;
+```
+
+These statements use autocommit and the same single-writer rule and input
+limits as COPY. INSERT appends, and UPDATE and DELETE check the scan's
+snapshot before committing. UPDATE accepts SQL expressions but leaves
+record keys and ordering fields fixed. RETURNING and ON CONFLICT are
+unsupported. TRUNCATE deletes all current rows within the write limit and
+preserves earlier snapshots.
+
+MERGE INTO supports one unconditional matched UPDATE and one unconditional
+unmatched INSERT in a single upsert commit. The target must have a completed
+snapshot. The extension checks that the selected action agrees with Hudi's
+record-key index and rejects repeated source keys.
+
+For a merge-on-read table, use `CALL hudi_compact('/path/to/table')` or pass
+the S3 table URI. The function returns the number of compacted file groups.
+When there are no log files to compact, it returns zero without a new commit.
+
+### Creating a local table
+
+Attach an unused local path with `RECORD_KEY` and create `main.records`.
+The default layout is copy-on-write. Set `MERGE_ON_READ true` on ATTACH to
+create a merge-on-read table.
+
+```sql
+ATTACH '/absolute/path/to/new_table' AS new_table (TYPE hudi, RECORD_KEY 'id');
+CREATE TABLE new_table.main.records (id BIGINT, label VARCHAR);
+```
+
+CREATE TABLE AS SELECT is also supported. Creation builds the new table
+beside the target directory and publishes it only after initialization and
+any initial data commit succeed. The initial schema supports BOOLEAN,
+INTEGER, BIGINT, FLOAT, DOUBLE, VARCHAR and BLOB. The record key must be
+INTEGER, BIGINT or VARCHAR. Constraints, generated columns and OR REPLACE
+are unsupported.
+
+DROP TABLE removes a local table created by DuckDB. Use DETACH to remove a
+binding while retaining its data. Object-store CREATE and DROP and
+transactional Hudi schema evolution through ALTER TABLE remain unsupported.
 
 Run the integration check with the matching DuckDB CLI and a local unsigned build.
 
