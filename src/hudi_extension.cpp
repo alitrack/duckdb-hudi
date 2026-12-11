@@ -2,6 +2,7 @@
 
 #include "hudi_extension.hpp"
 
+#include "hudi_catalog.hpp"
 #include "hudi_copy.hpp"
 #include "hudi_metadata.hpp"
 #include "hudi_scan.hpp"
@@ -14,6 +15,7 @@ namespace duckdb {
 
 static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(HudiCopyFunction());
+	loader.RegisterFunction(HudiCompactFunction());
 		auto scan = HudiReadFunction();
 	loader.RegisterFunction(scan);
 	scan.SetName("read_hudi");
@@ -26,6 +28,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 		loader.RegisterFunction(function);
 	}
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	RegisterHudiCatalog(config);
 	config.AddExtensionOption("hudi_row_estimate",
 	                          "Report the kernel's row count of the planned file slices as the estimated "
 	                          "cardinality of a hudi_scan (an estimate extrapolated from file sizes, "

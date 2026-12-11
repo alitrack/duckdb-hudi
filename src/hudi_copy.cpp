@@ -8,6 +8,8 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
@@ -24,20 +26,26 @@ constexpr idx_t MAX_APPEND_ROWS = 100000;
 constexpr idx_t MAX_APPEND_BYTES = 64 * 1024 * 1024;
 
 struct HudiCopyBindData : public FunctionData {
-	HudiCopyBindData(vector<LogicalType> types_p, vector<string> names_p)
-	    : types(std::move(types_p)), names(std::move(names_p)) {
+	HudiCopyBindData(vector<LogicalType> types_p, vector<string> names_p, HudiWriteOperation operation_p = HUDI_APPEND,
+	                 string snapshot_p = "", HudiCreateOptions create_p = {})
+	    : types(std::move(types_p)), names(std::move(names_p)), operation(operation_p), snapshot(std::move(snapshot_p)),
+	      create(std::move(create_p)) {
 	}
 
 	vector<LogicalType> types;
 	vector<string> names;
+	HudiWriteOperation operation;
+	string snapshot;
+	HudiCreateOptions create;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<HudiCopyBindData>(types, names);
+		return make_uniq<HudiCopyBindData>(types, names, operation, snapshot, create);
 	}
 
 	bool Equals(const FunctionData &other) const override {
 		auto &data = other.Cast<HudiCopyBindData>();
-		return types == data.types && names == data.names;
+		return types == data.types && names == data.names && operation == data.operation && snapshot == data.snapshot &&
+		       create.key == data.create.key && create.merge_on_read == data.create.merge_on_read;
 	}
 };
 
@@ -56,7 +64,9 @@ bool IsS3Target(const string &path) {
 	return StringUtil::StartsWith(path, "s3://");
 }
 
-void CheckTarget(ClientContext &context, const string &path) {
+} // namespace
+
+void CheckHudiWriteTarget(ClientContext &context, const string &path) {
 	if (path.find('\0') != string::npos ||
 	    (!IsS3Target(path) && (path.compare(0, 2, "//") == 0 || path.compare(0, 2, "\\\\") == 0 ||
 	                           !std::filesystem::u8path(path).is_absolute()))) {
@@ -71,15 +81,34 @@ void CheckTarget(ClientContext &context, const string &path) {
 	}
 }
 
+namespace {
+
+struct HudiWriteSecrets {
+	HudiWriteSecrets(ClientContext &context, const string &path) : fields(HudiS3WriteSecretFields(context, path)) {
+		for (const auto &field : fields) {
+			if (field.second.find('\0') != string::npos) {
+				throw InvalidInputException("A Hudi S3 secret field contains a NUL character");
+			}
+			keys.push_back(field.first.c_str());
+			values.push_back(field.second.c_str());
+		}
+	}
+
+	vector<pair<string, string>> fields;
+	vector<const char *> keys;
+	vector<const char *> values;
+};
+
 unique_ptr<GlobalFunctionData> InitializeCopy(ClientContext &context, FunctionData &bind_data, const string &path) {
-	CheckTarget(context, path);
-	if (!IsS3Target(path)) {
+	CheckHudiWriteTarget(context, path);
+	auto &data = bind_data.Cast<HudiCopyBindData>();
+	if (!IsS3Target(path) && data.operation != HUDI_CREATE) {
 		auto &fs = FileSystem::GetFileSystem(context);
 		if (!fs.DirectoryExists(path) || !fs.FileExists(fs.JoinPath(path, ".hoodie/hoodie.properties"))) {
 			throw IOException("Hudi COPY requires an existing Hudi table directory: %s", path);
 		}
 	}
-	return make_uniq<HudiCopyState>(bind_data.Cast<HudiCopyBindData>(), context.GetClientProperties(), path);
+	return make_uniq<HudiCopyState>(data, context.GetClientProperties(), path);
 }
 
 void CopySink(ExecutionContext &, FunctionData &, GlobalFunctionData &global, LocalFunctionData &, DataChunk &chunk) {
@@ -95,28 +124,34 @@ void CopySink(ExecutionContext &, FunctionData &, GlobalFunctionData &global, Lo
 
 void FinalizeCopy(ClientContext &context, FunctionData &bind_data, GlobalFunctionData &global) {
 	auto &state = global.Cast<HudiCopyState>();
-	if (!state.appender.RowCount()) {
+	auto &data = bind_data.Cast<HudiCopyBindData>();
+	if (!state.appender.RowCount() && data.operation != HUDI_CREATE) {
 		return;
 	}
 	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
-	CheckTarget(context, state.path);
-	auto &data = bind_data.Cast<HudiCopyBindData>();
+	CheckHudiWriteTarget(context, state.path);
 	ArrowSchemaWrapper schema;
 	ArrowConverter::ToArrowSchema(&schema.arrow_schema, data.types, data.names, state.properties);
 	ArrowArrayWrapper array;
-	array.arrow_array = state.appender.Finalize();
-	auto secret = HudiS3WriteSecretFields(context, state.path);
-	vector<const char *> secret_keys;
-	vector<const char *> secret_values;
-	for (const auto &field : secret) {
-		secret_keys.push_back(field.first.c_str());
-		secret_values.push_back(field.second.c_str());
+	if (state.appender.RowCount()) {
+		array.arrow_array = state.appender.Finalize();
 	}
-	if (hudi_table_append(state.path.c_str(), secret_keys.data(), secret_values.data(), secret.size(),
-	                      &schema.arrow_schema, &array.arrow_array) != 0) {
-		ThrowHudiError("failed to append to Hudi table");
+	if (data.operation == HUDI_CREATE) {
+		auto *rows = array.arrow_array.release ? &array.arrow_array : nullptr;
+		if (hudi_table_create(state.path.c_str(), data.create.key.c_str(), data.create.merge_on_read,
+		                      &schema.arrow_schema, rows)) {
+			ThrowHudiError("failed to create Hudi table");
+		}
+		return;
+	}
+	HudiWriteSecrets secret(context, state.path);
+	if (hudi_table_write(state.path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size(),
+	                     &schema.arrow_schema, &array.arrow_array, data.operation,
+	                     data.snapshot.empty() ? nullptr : data.snapshot.c_str()) != 0) {
+		ThrowHudiError(data.operation == HUDI_APPEND ? "failed to append to Hudi table"
+		                                             : "failed to mutate Hudi table");
 	}
 }
 
@@ -125,7 +160,7 @@ BoundStatement PlanCopy(Binder &binder, CopyStatement &statement) {
 	if (!info.options.empty() || !info.parsed_options.empty()) {
 		throw BinderException("Hudi COPY supports only FORMAT HUDI");
 	}
-	CheckTarget(binder.context, info.file_path);
+	CheckHudiWriteTarget(binder.context, info.file_path);
 
 	auto source = binder.Bind(*info.select_statement);
 	QueryResult::DeduplicateColumns(source.names);
@@ -160,6 +195,49 @@ BoundStatement PlanCopy(Binder &binder, CopyStatement &statement) {
 	return result;
 }
 
+struct HudiCompactBindData : public TableFunctionData {
+	string path;
+};
+
+unique_ptr<FunctionData> CompactBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                     vector<Identifier> &names) {
+	auto data = make_uniq<HudiCompactBindData>();
+	data->path = input.inputs[0].GetValue<string>();
+	CheckHudiWriteTarget(context, data->path);
+	names.emplace_back("compacted_file_groups");
+	types.push_back(LogicalType::UBIGINT);
+	return std::move(data);
+}
+
+struct HudiCompactState : public GlobalTableFunctionState {
+	bool finished = false;
+};
+
+unique_ptr<GlobalTableFunctionState> InitCompact(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<HudiCompactState>();
+}
+
+void RunCompact(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<HudiCompactState>();
+	if (state.finished) {
+		return;
+	}
+	auto &data = input.bind_data->Cast<HudiCompactBindData>();
+	CheckHudiWriteTarget(context, data.path);
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
+	HudiWriteSecrets secret(context, data.path);
+	uint64_t groups = 0;
+	if (hudi_table_compact(data.path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size(),
+	                       &groups)) {
+		ThrowHudiError("failed to compact Hudi table");
+	}
+	state.finished = true;
+	output.data[0].Append(Value::UBIGINT(groups));
+	output.CheckCardinality(1);
+}
+
 } // namespace
 
 CopyFunction HudiCopyFunction() {
@@ -174,6 +252,49 @@ CopyFunction HudiCopyFunction() {
 	};
 	function.copy_to_finalize = FinalizeCopy;
 	return function;
+}
+
+TableFunction HudiCompactFunction() {
+	return TableFunction("hudi_compact", {LogicalType::VARCHAR}, RunCompact, CompactBind, InitCompact);
+}
+
+PhysicalOperator &PlanHudiWrite(PhysicalPlanGenerator &planner, PhysicalOperator &source, const string &path,
+                                vector<string> names, HudiWriteOperation operation, string snapshot,
+                                HudiCreateOptions create) {
+	auto types = source.GetTypes();
+	vector<Identifier> identifiers;
+	for (const auto &name : names) {
+		identifiers.emplace_back(name);
+	}
+	auto data = make_uniq<HudiCopyBindData>(types, std::move(names), operation, std::move(snapshot), std::move(create));
+	auto &op = planner.Make<PhysicalCopyToFile>(vector<LogicalType> {LogicalType::BIGINT}, HudiCopyFunction(),
+	                                            std::move(data), source.estimated_cardinality);
+	auto &copy = op.Cast<PhysicalCopyToFile>();
+	copy.file_path = path;
+	copy.use_tmp_file = false;
+	copy.overwrite_mode = CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;
+	copy.per_thread_output = false;
+	copy.partition_output = false;
+	copy.write_empty_file = true;
+	copy.hive_file_pattern = true;
+	copy.names = std::move(identifiers);
+	copy.expected_types = std::move(types);
+	copy.batch_size = STANDARD_VECTOR_SIZE;
+	copy.write_partition_columns = true;
+	copy.return_type = CopyFunctionReturnType::CHANGED_ROWS;
+	copy.children.push_back(source);
+	return copy;
+}
+
+void CreateHudiLocalTable(ClientContext &context, const string &path, const HudiCreateOptions &create,
+                          const vector<LogicalType> &types, const vector<string> &names) {
+	CheckHudiWriteTarget(context, path);
+	ArrowSchemaWrapper schema;
+	auto properties = context.GetClientProperties();
+	ArrowConverter::ToArrowSchema(&schema.arrow_schema, types, names, properties);
+	if (hudi_table_create(path.c_str(), create.key.c_str(), create.merge_on_read, &schema.arrow_schema, nullptr)) {
+		ThrowHudiError("failed to create Hudi table");
+	}
 }
 
 } // namespace duckdb

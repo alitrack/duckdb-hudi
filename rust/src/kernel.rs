@@ -441,11 +441,10 @@ impl Drop for CopyWriteLease {
     }
 }
 
-pub fn append_table(
+fn bind_write_target(
     target: &str,
     secret: &[(String, String)],
-    batch: RecordBatch,
-) -> Result<(), String> {
+) -> Result<(TableBuilder, CopyWriteLease), String> {
     let (uri, store, identity) = if target.starts_with("s3://") {
         let uri = Url::parse(target).map_err(|_| "invalid s3:// table URI")?;
         let bucket = s3_bucket(&uri).ok_or("s3:// table URI requires a bucket")?;
@@ -487,16 +486,277 @@ pub fn append_table(
         let identity = uri.to_string();
         (uri, None, identity)
     };
-    let _lease = CopyWriteLease::acquire(identity)?;
+    let lease = CopyWriteLease::acquire(identity)?;
+    let mut builder = TableBuilder::from_base_uri(uri.as_str());
+    if let Some(store) = store {
+        builder = builder.with_object_store(store);
+    }
+    Ok((builder, lease))
+}
+
+pub fn compact_table(target: &str, secret: &[(String, String)]) -> Result<u64, String> {
+    let (mut builder, _lease) = bind_write_target(target, secret)?;
     runtime().block_on(async {
-        let mut builder = TableBuilder::from_base_uri(uri.as_str());
-        if let Some(store) = store {
-            builder = builder.with_object_store(store);
-        }
         let mut table = builder.build().await.map_err(|e| e.to_string())?;
-        table.append([batch]).await.map_err(|e| e.to_string())?;
+        let result = table.compact().await.map_err(|e| e.to_string())?;
+        Ok(result.num_file_groups as u64)
+    })
+}
+
+pub fn write_table(
+    target: &str,
+    secret: &[(String, String)],
+    batch: RecordBatch,
+    operation: i32,
+    expected_snapshot: Option<String>,
+) -> Result<(), String> {
+    let (mut builder, _lease) = bind_write_target(target, secret)?;
+    runtime().block_on(async {
+        let mut table = builder.build().await.map_err(|e| e.to_string())?;
+        if let Some(snapshot) = expected_snapshot {
+            if snapshot == "unknown" || table_snapshot_id(&table) != snapshot {
+                return Err(
+                    "Hudi table snapshot changed before the write; retry the statement".into(),
+                );
+            }
+        }
+        match operation {
+            0 => table.append([batch]).await,
+            1 => {
+                use arrow::array::AsArray;
+                let (key, _) = write_layout(&table)?;
+                let keys = batch
+                    .column_by_name(&key)
+                    .ok_or("missing Hudi record key")?;
+                let keys =
+                    arrow_cast::cast(keys.as_ref(), &DataType::Utf8).map_err(|e| e.to_string())?;
+                let unique: HashSet<_> = keys.as_string::<i32>().iter().flatten().collect();
+                if unique.len() != batch.num_rows() {
+                    return Err("Hudi UPDATE requires distinct non-NULL record keys".into());
+                }
+                table.upsert([batch]).await
+            }
+            2 => {
+                use arrow::array::AsArray;
+                write_layout(&table)?;
+                if batch.num_columns() != 1 {
+                    return Err("Hudi DELETE requires one record key column".into());
+                }
+                let column = arrow_cast::cast(batch.column(0).as_ref(), &DataType::Utf8)
+                    .map_err(|e| e.to_string())?;
+                let keys: BTreeSet<_> = column.as_string::<i32>().iter().flatten().collect();
+                if keys.len() != batch.num_rows() {
+                    return Err("Hudi DELETE requires distinct non-NULL record keys".into());
+                }
+                table
+                    .delete_keys(keys.into_iter().map(|key| hudi::index::HoodieKey {
+                        record_key: key.to_owned(),
+                        partition_path: String::new(),
+                    }))
+                    .await
+            }
+            4 => {
+                use arrow::array::AsArray;
+                use hudi::index::{HoodieIndex, HoodieKey};
+                let (key_field, _) = write_layout(&table)?;
+                let marker = batch
+                    .num_columns()
+                    .checked_sub(1)
+                    .ok_or("missing Hudi MERGE key marker")?;
+                let matched = arrow_cast::cast(batch.column(marker).as_ref(), &DataType::Utf8)
+                    .map_err(|e| e.to_string())?;
+                let mut batch = batch;
+                batch.remove_column(marker);
+                let column = batch
+                    .column_by_name(&key_field)
+                    .ok_or("missing Hudi record key")?;
+                let column = arrow_cast::cast(column.as_ref(), &DataType::Utf8)
+                    .map_err(|e| e.to_string())?;
+                let mut seen = HashSet::new();
+                let mut keys = Vec::with_capacity(batch.num_rows());
+                let mut expected = Vec::with_capacity(batch.num_rows());
+                for (key, matched) in column
+                    .as_string::<i32>()
+                    .iter()
+                    .zip(matched.as_string::<i32>().iter())
+                {
+                    let key = key.ok_or("Hudi MERGE requires non-NULL record keys")?;
+                    if !seen.insert(key) {
+                        return Err("Hudi MERGE requires distinct record keys".into());
+                    }
+                    if matched.is_some_and(|old_key| old_key != key) {
+                        return Err("Hudi MERGE cannot change a matched record key".into());
+                    }
+                    keys.push(HoodieKey {
+                        record_key: key.to_owned(),
+                        partition_path: String::new(),
+                    });
+                    expected.push(matched.is_some());
+                }
+                let locations = hudi::index::for_table_checked(&table)
+                    .await
+                    .tag_location(&table, &keys)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                for (key, existed) in keys.iter().zip(expected) {
+                    if locations.get(key).is_some_and(Option::is_some) != existed {
+                        return Err("Hudi MERGE action conflicts with record key existence".into());
+                    }
+                }
+                table.upsert([batch]).await
+            }
+            _ => return Err("invalid Hudi write operation".into()),
+        }
+        .map_err(|e| e.to_string())?;
         Ok(())
     })
+}
+
+/// Build a new local table privately and publish it with a directory rename
+/// after its first commit (for CTAS). The target must be unused.
+pub fn create_local_table(
+    target: &str,
+    key: &str,
+    merge_on_read: bool,
+    schema: &Schema,
+    rows: Option<RecordBatch>,
+) -> Result<(), String> {
+    use hudi::config::table::TableTypeValue;
+    use std::path::Path;
+
+    let target = Path::new(target);
+    let name = target
+        .file_name()
+        .ok_or("Hudi CREATE requires a new directory path")?;
+    let parent = target
+        .parent()
+        .ok_or("Hudi CREATE requires an absolute local path")?;
+    if !target.is_absolute() {
+        return Err("Hudi CREATE requires an absolute local path".into());
+    }
+    let parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    let target = parent.join(name);
+    let identity = Url::from_directory_path(&target).map_err(|_| "invalid Hudi directory")?;
+    let _lease = CopyWriteLease::acquire(identity.to_string())?;
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err("Hudi CREATE target already exists".into());
+    }
+    let field = schema.field_with_name(key).map_err(|e| e.to_string())?;
+    if !matches!(
+        field.data_type(),
+        DataType::Int32 | DataType::Int64 | DataType::Utf8
+    ) {
+        return Err("Hudi CREATE record key must be INTEGER, BIGINT or VARCHAR".into());
+    }
+    for field in schema.fields() {
+        let name = field.name();
+        let mut chars = name.chars();
+        if name.starts_with("_hoodie_")
+            || !chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!("invalid Hudi field name '{name}'"));
+        }
+        if !matches!(
+            field.data_type(),
+            DataType::Boolean
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Utf8
+                | DataType::Binary
+        ) {
+            return Err(format!(
+                "column '{name}' has an unsupported Hudi CREATE type"
+            ));
+        }
+    }
+    let schema = arrow_avro::schema::AvroSchema::try_from(schema).map_err(|e| e.to_string())?;
+    let stage = tempfile::Builder::new()
+        .prefix(".duckdb-hudi-create-")
+        .tempdir_in(&parent)
+        .map_err(|e| e.to_string())?;
+    let uri =
+        Url::from_directory_path(stage.path()).map_err(|_| "invalid Hudi staging directory")?;
+    let kind = if merge_on_read {
+        TableTypeValue::MergeOnRead
+    } else {
+        TableTypeValue::CopyOnWrite
+    };
+    runtime().block_on(async {
+        let mut table = Table::create(uri.as_str())
+            .with_table_name("records")
+            .with_table_type(kind)
+            .with_record_key_fields([key])
+            .with_option("hoodie.table.create.schema", schema.json_string)
+            .with_option("hoodie.table.duckdb.created", "true")
+            .create()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(rows) = rows.filter(|rows| rows.num_rows() > 0) {
+            table.append([rows]).await.map_err(|e| e.to_string())?;
+        }
+        Ok::<_, String>(())
+    })?;
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err("Hudi CREATE target appeared during the write".into());
+    }
+    std::fs::rename(stage.path(), target).map_err(|e| e.to_string())
+}
+
+pub fn drop_local_table(target: &str) -> Result<(), String> {
+    let path = std::path::Path::new(target);
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !path.is_absolute() || !metadata.file_type().is_dir() {
+        return Err("Hudi DROP requires a local table directory, without a symlink".into());
+    }
+    let (mut builder, _lease) = bind_write_target(target, &[])?;
+    runtime().block_on(async {
+        let table = builder.build().await.map_err(|e| e.to_string())?;
+        if table
+            .hudi_options()
+            .get("hoodie.table.duckdb.created")
+            .map(String::as_str)
+            != Some("true")
+        {
+            return Err("Hudi DROP requires a table created by DuckDB".to_string());
+        }
+        Ok(())
+    })?;
+    let parent = path
+        .parent()
+        .ok_or("Hudi DROP requires a table directory with a parent")?;
+    let trash = tempfile::Builder::new()
+        .prefix(".duckdb-hudi-drop-")
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
+    // Unpublish atomically before cleaning the contents. If deletion fails,
+    // the directory is already detached from the table's original path.
+    std::fs::rename(path, trash.path().join("table")).map_err(|e| e.to_string())
+}
+
+pub fn write_layout(table: &Table) -> Result<(String, String), String> {
+    let options = table.hudi_options();
+    let property = |key: &str| options.get(key).map(String::as_str).unwrap_or_default();
+    let key = property("hoodie.table.recordkey.fields");
+    if !matches!(property("hoodie.table.version"), "8" | "9")
+        || !property("hoodie.table.partition.fields").is_empty()
+        || property("hoodie.populate.meta.fields") == "false"
+        || key.is_empty()
+        || key.contains(',')
+    {
+        return Err("Hudi SQL mutations require a v8/v9 unpartitioned table with one record key and metadata fields".to_string());
+    }
+    let ordering = property("hoodie.table.ordering.fields");
+    let ordering = if ordering.is_empty() {
+        property("hoodie.table.precombine.field")
+    } else {
+        ordering
+    };
+    Ok((key.to_owned(), ordering.to_owned()))
 }
 
 /// A store's identity: its root (scheme, authority and bucket) and the storage

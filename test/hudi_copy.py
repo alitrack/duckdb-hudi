@@ -139,6 +139,61 @@ def main():
             expect(timeline, *committed)
             print(f"{kind}: one append commit, snapshot and time travel verified")
 
+            attach = f"ATTACH {target} AS attached (TYPE hudi);"
+            records = "attached.main.records"
+            latest = f"SELECT id, label FROM {records} WHERE id IN (1, 9000) ORDER BY id;"
+            expect(
+                f"{attach} INSERT INTO {records} VALUES (9000, 'new'); {latest}",
+                f"1,{seed_label}", "9000,new",
+            )
+            expect(
+                f"{attach} UPDATE {records} SET label = upper(label) || '-edited' WHERE id = 9000; {latest}",
+                f"1,{seed_label}", "9000,NEW-edited",
+            )
+            expect(
+                f"{attach} DELETE FROM {records} WHERE id = 9000; {latest}",
+                f"1,{seed_label}",
+            )
+            after_dml = checked_output(run(timeline))
+            assert after_dml[:len(committed)] == committed and len(after_dml) == len(committed) + 3, after_dml
+            expect(f"{attach} UPDATE {records} SET label = 'unused' WHERE id = -1;")
+            expect(f"{attach} DELETE FROM {records} WHERE id = -1;")
+            reject(f"{attach} UPDATE {records} SET id = 10000 WHERE id = 1;", "cannot change record key")
+            reject(f"{attach} BEGIN; DELETE FROM {records} WHERE id = 1;", "requires autocommit")
+            expect(timeline, *after_dml)
+            expect(f"SELECT count(*) FROM hudi_scan({target}, as_of => '{committed[-1]}');", "4099")
+            print(f"{kind}: INSERT, UPDATE, DELETE and snapshot preservation verified")
+
+            if kind == "mor":
+                compact = f"CALL hudi_compact({target});"
+                groups = checked_output(run(compact))
+                assert len(groups) == 1 and int(groups[0]) > 0, groups
+                expect(compact, "0")
+                expect(count, "4099")
+                print(f"{kind}: compaction preserved the snapshot and a second call made no changes")
+
+            history = checked_output(run(
+                f"SELECT max(timestamp) FROM hudi_commits({target});"
+            ))[0]
+            expect(f"{attach} TRUNCATE TABLE {records}; SELECT count(*) FROM {records};", "0")
+            expect(f"SELECT count(*) FROM hudi_scan({target}, as_of => '{history}');", "4099")
+            print(f"{kind}: TRUNCATE cleared the latest snapshot and preserved history")
+
+            expect(f"{attach} INSERT INTO {records} VALUES (1, 'before-merge');")
+            before_merge = checked_output(run(timeline))
+            merge = (
+                f"MERGE INTO {records} AS t USING (VALUES "
+                f"(1::BIGINT, 'merged'), (2::BIGINT, 'inserted')) AS s(id, label) ON t.id = s.id "
+                f"WHEN MATCHED THEN UPDATE SET label = s.label "
+                f"WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.label);"
+            )
+            expect(f"{attach} {merge} SELECT id, label FROM {records} ORDER BY id;", "1,merged", "2,inserted")
+            before_conflict = checked_output(run(timeline))
+            assert before_conflict[:-1] == before_merge and len(before_conflict) == len(before_merge) + 1
+            reject(f"{attach} {merge.replace('t.id = s.id', 'false')}", "conflicts with record key existence")
+            expect(timeline, *before_conflict)
+            print(f"{kind}: MERGE updated and inserted records in one commit")
+
         missing = f"{root}/missing"
         reject(
             f"COPY (SELECT 1 AS id) TO {literal(missing)} (FORMAT HUDI);",
@@ -152,6 +207,30 @@ def main():
             )
         else:
             assert not Path(missing).exists()
+
+            create_path = Path(directory) / "create"
+            create = f"ATTACH {literal(create_path)} AS new_table (TYPE hudi, RECORD_KEY 'id');"
+            expect(
+                f"{create} CREATE TABLE new_table.main.records (id BIGINT, label VARCHAR); "
+                f"INSERT INTO new_table.main.records VALUES (1, 'created'); "
+                f"SELECT id, label FROM new_table.main.records;",
+                "1,created",
+            )
+            expect(f"ATTACH {literal(create_path)} AS created (TYPE hudi); DROP TABLE created.main.records;")
+            assert not create_path.exists()
+            ctas_path = Path(directory) / "ctas"
+            ctas = f"ATTACH {literal(ctas_path)} AS new_table (TYPE hudi, RECORD_KEY 'id', MERGE_ON_READ true);"
+            reject(
+                f"{ctas} CREATE TABLE new_table.main.records AS SELECT NULL::BIGINT AS id, 'bad' AS label;",
+                "failed to create Hudi table",
+            )
+            assert not ctas_path.exists()
+            expect(
+                f"{ctas} CREATE TABLE new_table.main.records AS SELECT 1::BIGINT AS id, 'ctas' AS label; "
+                f"SELECT id, label FROM new_table.main.records;",
+                "1,ctas",
+            )
+            print("local CREATE, CTAS and DROP verified")
 
     reject(
         "COPY (SELECT 1 AS id) TO 'https://example.test/table' (FORMAT HUDI);",
