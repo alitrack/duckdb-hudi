@@ -95,7 +95,8 @@ const char *hudi_last_error(void);
 
 // Append one batch as one commit. Borrows the schema and takes ownership of the array
 // if it imports it. The caller releases the array if its release callback is still set.
-int hudi_table_append(const char *path, const struct ArrowSchema *schema, struct ArrowArray *array);
+int hudi_table_append(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                      size_t secret_count, const struct ArrowSchema *schema, struct ArrowArray *array);
 
 int hudi_table_open(const char *uri, const char *hudi_options, HudiTable **out);
 // Takes ownership of `io->ctx` whether or not the open succeeds. When `io`

@@ -87,11 +87,29 @@ key and any partition and ordering fields. Omit the `_hoodie_*` metadata
 columns. A nonempty statement returns the number of input rows and commits
 the append once through hudi-rs. An empty query makes no commit.
 
-This entry point accepts existing local tables in autocommit mode. Use a
-single writer for the target table. It buffers up to 100,000 rows or 64 MiB of
-Arrow data and rejects additional COPY options. The kernel validates the
-table and input schema. Creation, upsert, deletion, and remote writes are
-outside this entry point.
+The target can also be an existing S3 table. For a path-style S3-compatible
+endpoint such as Silo, use a DuckDB S3 secret scoped to the table prefix.
+
+```sql
+LOAD httpfs;
+CREATE TEMPORARY SECRET hudi_writer (
+    TYPE s3, PROVIDER config, KEY_ID '<writer-key>', SECRET '<writer-secret>',
+    REGION 'us-east-1', ENDPOINT 'silo.example.net:9000', URL_STYLE 'path',
+    USE_SSL true, SCOPE 's3://warehouse/events/'
+);
+COPY (SELECT id, name FROM new_rows)
+TO 's3://warehouse/events' (FORMAT HUDI);
+```
+
+The kernel writes the data and timeline objects directly using the matching
+secret. COPY requires explicit signing credentials in that secret and
+honors DuckDB's external-access and filesystem settings. The writer needs
+object read, list, put and delete permissions for the table.
+
+Use autocommit and one writer per table across clients. Concurrent COPYs of
+the same target in one DuckDB process are rejected. Each statement accepts
+up to 100,000 rows and 64 MiB of Arrow data. Table creation, upserts and
+deletion are outside this entry point.
 
 Run the integration check with the matching DuckDB CLI and a local unsigned build.
 
@@ -100,6 +118,14 @@ cargo build --manifest-path rust/Cargo.toml --locked --release --example seed_co
 python3 test/hudi_copy.py /path/to/duckdb /path/to/hudi.duckdb_extension \
   rust/target/release/examples/seed_copy_test
 ```
+
+To run the same check against an HTTP S3-compatible test endpoint, also pass
+the matching httpfs extension path and a fresh prefix in an existing bucket
+as fourth and fifth arguments. Set `HUDI_TEST_S3_ENDPOINT` to the test
+`host:port`, `HUDI_TEST_S3_ACCESS_KEY` and `HUDI_TEST_S3_SECRET_KEY` to the test
+writer credentials, and `HUDI_TEST_S3_READ_ACCESS_KEY` and
+`HUDI_TEST_S3_READ_SECRET_KEY` to the read-only credentials. The check creates
+two fixture tables at that prefix for inspection.
 
 ## Filter pushdown
 

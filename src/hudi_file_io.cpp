@@ -410,7 +410,7 @@ bool HudiShouldReadThroughDuckDB(ClientContext &context, const string &uri, cons
 // read as httpfs reads it (the secret's value, else the matching s3_*
 // setting), empty when unset. Empty for a scheme other than s3 and s3a.
 static vector<pair<string, string>> S3SecretFields(ClientContext &context, const string &uri,
-	                                                 SecretPersistType *persist_type = nullptr) {
+	                                                 SecretPersistType *persist_type, bool use_settings) {
 	vector<pair<string, string>> fields;
 	auto secret_type = SecretTypeOf(uri);
 	if (!secret_type || string(secret_type) != "s3") {
@@ -442,7 +442,9 @@ static vector<pair<string, string>> S3SecretFields(ClientContext &context, const
 	for (auto &field : FIELDS) {
 		Value value;
 		string text;
-		if (reader.TryGetSecretKeyOrSetting(field[0], field[1], value) && !value.IsNull()) {
+		auto found = use_settings ? bool(reader.TryGetSecretKeyOrSetting(field[0], field[1], value))
+		                          : secret->TryGetValue(field[0], value);
+		if (found && !value.IsNull()) {
 			text = value.ToString();
 		}
 		fields.emplace_back(field[0], std::move(text));
@@ -450,10 +452,14 @@ static vector<pair<string, string>> S3SecretFields(ClientContext &context, const
 	return fields;
 }
 
+vector<pair<string, string>> HudiS3WriteSecretFields(ClientContext &context, const string &uri) {
+	return S3SecretFields(context, uri, nullptr, false);
+}
+
 shared_ptr<HudiTableHandle> HudiOpenWithDuckDBFileSystem(ClientContext &context, const string &uri,
                                                          const string &hudi_options) {
 	SecretPersistType persist_type = SecretPersistType::PERSISTENT;
-	auto secret = S3SecretFields(context, uri, &persist_type);
+	auto secret = S3SecretFields(context, uri, &persist_type, true);
 	bool ephemeral = persist_type != SecretPersistType::PERSISTENT;
 	vector<const char *> secret_keys;
 	vector<const char *> secret_values;
