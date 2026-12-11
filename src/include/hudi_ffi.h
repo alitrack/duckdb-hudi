@@ -105,7 +105,7 @@ typedef enum HudiWriteOperation {
 
 int hudi_table_write(const char *path, const char *const *secret_keys, const char *const *secret_values,
                      size_t secret_count, const struct ArrowSchema *schema, struct ArrowArray *array, int operation,
-                     const char *expected_snapshot);
+                     const char *expected_snapshot, bool cow_only);
 int hudi_table_drop(const char *path, const char *const *secret_keys, const char *const *secret_values,
                     size_t secret_count);
 int hudi_table_create(const char *path, const char *const *secret_keys, const char *const *secret_values,

@@ -528,10 +528,14 @@ pub fn write_table(
     batch: RecordBatch,
     operation: i32,
     expected_snapshot: Option<String>,
+    cow_only: bool,
 ) -> Result<(), String> {
     let (mut builder, _lease) = bind_write_target(target, secret)?;
     runtime().block_on(async {
         let mut table = builder.build().await.map_err(|e| e.to_string())?;
+        if cow_only && table.is_mor() {
+            return Err("Hive Metastore read-optimized Hudi aliases are read-only; use the realtime table".into());
+        }
         if let Some(snapshot) = expected_snapshot {
             if snapshot == "unknown" || table_snapshot_id(&table) != snapshot {
                 return Err(

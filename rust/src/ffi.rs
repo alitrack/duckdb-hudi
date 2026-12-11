@@ -122,6 +122,7 @@ pub unsafe extern "C" fn hudi_table_write(
     array: *mut FFI_ArrowArray,
     operation: i32,
     expected_snapshot: *const c_char,
+    cow_only: bool,
 ) -> i32 {
     guarded(|| {
         let path = required_str(path, "table path")?;
@@ -140,6 +141,7 @@ pub unsafe extern "C" fn hudi_table_write(
             batch,
             operation,
             optional_string(expected_snapshot, "expected snapshot")?,
+            cow_only,
         )
     })
 }
