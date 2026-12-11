@@ -140,27 +140,41 @@ For a merge-on-read table, use `CALL hudi_compact('/path/to/table')` or pass
 the S3 table URI. The function returns the number of compacted file groups.
 When there are no log files to compact, it returns zero without a new commit.
 
-### Creating a local table
+### Creating and dropping tables
 
-Attach an unused local path with `RECORD_KEY` and create `main.records`.
-The default layout is copy-on-write. Set `MERGE_ON_READ true` on ATTACH to
-create a merge-on-read table.
+Attach an unused local path or S3 prefix with `RECORD_KEY` and create
+`main.records`. The default layout is copy-on-write. Set `MERGE_ON_READ true`
+on ATTACH to create a merge-on-read table. An S3 target requires the same
+scoped DuckDB S3 secret as COPY and a nonempty table prefix below the bucket.
 
 ```sql
 ATTACH '/absolute/path/to/new_table' AS new_table (TYPE hudi, RECORD_KEY 'id');
 CREATE TABLE new_table.main.records (id BIGINT, label VARCHAR);
 ```
 
-CREATE TABLE AS SELECT is also supported. Creation builds the new table
-beside the target directory and publishes it only after initialization and
-any initial data commit succeed. The initial schema supports BOOLEAN,
+CREATE TABLE AS SELECT is also supported. Local creation publishes the
+table with a directory rename. S3 creation writes Hudi data and timeline
+objects directly to the bucket and publishes the root `hoodie.properties`
+with a conditional PUT after initialization and any initial data commit
+succeed. The kernel builds an empty metadata template in a private temporary
+directory. CTAS rows are never staged on disk. The initial schema supports BOOLEAN,
 INTEGER, BIGINT, FLOAT, DOUBLE, VARCHAR and BLOB. The record key must be
 INTEGER, BIGINT or VARCHAR. Constraints, generated columns and OR REPLACE
 are unsupported.
 
-DROP TABLE removes a local table created by DuckDB. Use DETACH to remove a
-binding while retaining its data. Object-store CREATE and DROP and
-transactional Hudi schema evolution through ALTER TABLE remain unsupported.
+DROP TABLE removes a table created by DuckDB. For S3, it removes the table
+properties before deleting the remaining objects under the table prefix.
+Use DETACH to remove a binding while retaining its data. Keep one writer
+per table and stop readers before dropping it.
+
+S3 lifecycle operations reserve the prefix with `.hoodie/.duckdb-ddl`.
+A failed CTAS cleans up its unpublished objects when S3 is reachable. If
+DROP reports that cleanup can be retried, retry from the same attachment.
+After an interrupted operation or an ambiguous publication error, verify the
+prefix and resolve the reservation before writing to it again. The table
+path cannot be reused while the reservation exists.
+
+Transactional schema evolution through ALTER TABLE remains unsupported.
 
 Run the integration check with the matching DuckDB CLI and a local unsigned build.
 
@@ -176,7 +190,9 @@ as fourth and fifth arguments. Set `HUDI_TEST_S3_ENDPOINT` to the test
 `host:port`, `HUDI_TEST_S3_ACCESS_KEY` and `HUDI_TEST_S3_SECRET_KEY` to the test
 writer credentials, and `HUDI_TEST_S3_READ_ACCESS_KEY` and
 `HUDI_TEST_S3_READ_SECRET_KEY` to the read-only credentials. The check creates
-two fixture tables at that prefix for inspection.
+two fixture tables at that prefix for inspection. It also creates and
+drops separate DuckDB-owned targets for CREATE and CTAS, including a failed
+CTAS retry on each table layout.
 
 ## Filter pushdown
 

@@ -11,3 +11,5 @@
 pub mod duckdb_io;
 pub mod ffi;
 pub mod kernel;
+
+mod s3_ddl;

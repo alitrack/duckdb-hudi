@@ -138,15 +138,15 @@ void FinalizeCopy(ClientContext &context, FunctionData &bind_data, GlobalFunctio
 	if (state.appender.RowCount()) {
 		array.arrow_array = state.appender.Finalize();
 	}
+	HudiWriteSecrets secret(context, state.path);
 	if (data.operation == HUDI_CREATE) {
 		auto *rows = array.arrow_array.release ? &array.arrow_array : nullptr;
-		if (hudi_table_create(state.path.c_str(), data.create.key.c_str(), data.create.merge_on_read,
-		                      &schema.arrow_schema, rows)) {
+		if (hudi_table_create(state.path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size(),
+		                      data.create.key.c_str(), data.create.merge_on_read, &schema.arrow_schema, rows)) {
 			ThrowHudiError("failed to create Hudi table");
 		}
 		return;
 	}
-	HudiWriteSecrets secret(context, state.path);
 	if (hudi_table_write(state.path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size(),
 	                     &schema.arrow_schema, &array.arrow_array, data.operation,
 	                     data.snapshot.empty() ? nullptr : data.snapshot.c_str()) != 0) {
@@ -286,15 +286,42 @@ PhysicalOperator &PlanHudiWrite(PhysicalPlanGenerator &planner, PhysicalOperator
 	return copy;
 }
 
-void CreateHudiLocalTable(ClientContext &context, const string &path, const HudiCreateOptions &create,
-                          const vector<LogicalType> &types, const vector<string> &names) {
+void CreateHudiTable(ClientContext &context, const string &path, const HudiCreateOptions &create,
+                     const vector<LogicalType> &types, const vector<string> &names) {
 	CheckHudiWriteTarget(context, path);
 	ArrowSchemaWrapper schema;
 	auto properties = context.GetClientProperties();
 	ArrowConverter::ToArrowSchema(&schema.arrow_schema, types, names, properties);
-	if (hudi_table_create(path.c_str(), create.key.c_str(), create.merge_on_read, &schema.arrow_schema, nullptr)) {
+	HudiWriteSecrets secret(context, path);
+	if (hudi_table_create(path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size(),
+	                      create.key.c_str(), create.merge_on_read, &schema.arrow_schema, nullptr)) {
 		ThrowHudiError("failed to create Hudi table");
 	}
+}
+
+void DropHudiTable(ClientContext &context, const string &path) {
+	CheckHudiWriteTarget(context, path);
+	HudiWriteSecrets secret(context, path);
+	if (hudi_table_drop(path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size()) != 0) {
+		ThrowHudiError("failed to drop Hudi table");
+	}
+}
+
+bool HudiTableExists(ClientContext &context, const string &path) {
+	if (!IsS3Target(path)) {
+		auto &fs = FileSystem::GetFileSystem(context);
+		return fs.FileExists(fs.JoinPath(path, ".hoodie/hoodie.properties"));
+	}
+	auto denial = HudiNativeIoDenial(context, path);
+	if (!denial.empty()) {
+		throw PermissionException("Hudi table lookup: %s", denial);
+	}
+	HudiWriteSecrets secret(context, path);
+	bool exists = false;
+	if (hudi_s3_table_exists(path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size(), &exists)) {
+		ThrowHudiError("failed to look up Hudi table");
+	}
+	return exists;
 }
 
 } // namespace duckdb

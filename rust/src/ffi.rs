@@ -144,10 +144,13 @@ pub unsafe extern "C" fn hudi_table_write(
     })
 }
 
-/// Create a local table, optionally with the first batch of rows.
+/// Create a table, optionally with the first batch of rows.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_create(
     path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
     key: *const c_char,
     merge_on_read: bool,
     schema: *const FFI_ArrowSchema,
@@ -171,14 +174,43 @@ pub unsafe extern "C" fn hudi_table_create(
                 .map_err(|e| e.to_string())?,
             )
         };
-        kernel::create_local_table(path, key, merge_on_read, &schema_ref, rows)
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        kernel::create_table(path, &secret, key, merge_on_read, &schema_ref, rows)
     })
 }
 
-/// Remove a local Hudi table owned by DuckDB.
+/// Remove a Hudi table owned by DuckDB.
 #[no_mangle]
-pub unsafe extern "C" fn hudi_table_drop(path: *const c_char) -> i32 {
-    guarded(|| kernel::drop_local_table(required_str(path, "table path")?))
+pub unsafe extern "C" fn hudi_table_drop(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        kernel::drop_table(path, &secret)
+    })
+}
+
+/// Check only the canonical properties object using the matching S3 secret.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_s3_table_exists(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+    exists: *mut bool,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        let target = kernel::S3WriteTarget::bind(path, &secret)?;
+        *exists.as_mut().ok_or("missing Hudi table exists output")? =
+            crate::s3_ddl::exists(&target)?;
+        Ok(())
+    })
 }
 
 /// Run one Hudi table compaction, returning the number of compacted groups.
