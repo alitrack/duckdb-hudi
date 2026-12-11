@@ -13,15 +13,16 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use arrow::array::RecordBatchReader;
+use arrow::array::{RecordBatchReader, StructArray};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::error::ArrowError;
-use arrow::ffi::FFI_ArrowSchema;
+use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use futures::future::{AbortHandle, Aborted};
 use futures::stream::{BoxStream, StreamExt};
 use futures::FutureExt;
+use hudi::table::builder::TableBuilder;
 use hudi::table::ReadOptions;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinHandle};
@@ -88,6 +89,39 @@ unsafe fn optional_slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     } else {
         std::slice::from_raw_parts(ptr, len)
     }
+}
+
+/// Append a DuckDB Arrow batch to an existing local Hudi table.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_append(
+    path: *const c_char,
+    schema: *const FFI_ArrowSchema,
+    array: *mut FFI_ArrowArray,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let uri = url::Url::from_directory_path(path)
+            .map_err(|_| "Hudi COPY requires an absolute local table path".to_string())?;
+        if uri.host().is_some() {
+            return Err("Hudi COPY requires a local table path".to_string());
+        }
+        let schema = schema.as_ref().ok_or("missing Arrow schema")?;
+        if array.is_null() {
+            return Err("missing Arrow array".to_string());
+        }
+        let schema_ref = Arc::new(Schema::try_from(schema).map_err(|e| e.to_string())?);
+        let data = from_ffi(FFI_ArrowArray::from_raw(array), schema).map_err(|e| e.to_string())?;
+        let batch = RecordBatch::try_new(schema_ref, StructArray::from(data).columns().to_vec())
+            .map_err(|e| e.to_string())?;
+        kernel::runtime().block_on(async {
+            let mut table = TableBuilder::from_base_uri(uri.as_str())
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            table.append([batch]).await.map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    })
 }
 
 unsafe fn optional_string(ptr: *const c_char, what: &str) -> Result<Option<String>, String> {

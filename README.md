@@ -1,6 +1,6 @@
 # duckdb-hudi
 
-Read [Apache Hudi](https://hudi.apache.org/) tables in DuckDB through the
+Read and append to [Apache Hudi](https://hudi.apache.org/) tables in DuckDB through the
 [hudi-rs](https://github.com/apache/hudi-rs) kernel.
 
 The extension is a C++ DuckDB extension (`src/`) over a Rust static library
@@ -74,6 +74,32 @@ The result schema is the kernel's Arrow schema mapped by DuckDB's Arrow reader,
 so every Arrow type the kernel can emit (decimal, timestamp-with-tz,
 list/map/struct, interval, binary, …) flows through unchanged. A local path may
 be relative to the working directory.
+
+## Appending to an existing table
+
+```sql
+COPY (SELECT id, name FROM new_rows)
+TO '/absolute/path/to/hudi_table' (FORMAT HUDI);
+```
+
+The query must supply the target table's data columns, including its record
+key and any partition and ordering fields. Omit the `_hoodie_*` metadata
+columns. A nonempty statement returns the number of input rows and commits
+the append once through hudi-rs. An empty query makes no commit.
+
+This entry point accepts existing local tables in autocommit mode. Use a
+single writer for the target table. It buffers up to 100,000 rows or 64 MiB of
+Arrow data and rejects additional COPY options. The kernel validates the
+table and input schema. Creation, upsert, deletion, and remote writes are
+outside this entry point.
+
+Run the integration check with the matching DuckDB CLI and a local unsigned build.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release --example seed_copy_test
+python3 test/hudi_copy.py /path/to/duckdb /path/to/hudi.duckdb_extension \
+  rust/target/release/examples/seed_copy_test
+```
 
 ## Filter pushdown
 
