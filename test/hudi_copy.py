@@ -205,6 +205,64 @@ def main():
                 f"COPY (SELECT 6000::BIGINT AS id, 'unused' AS label) TO {alias} (FORMAT HUDI);",
                 "requires a canonical s3:// table URI",
             )
+
+            def write_attachment(uri, kind, create=False):
+                options = ""
+                if create:
+                    options = ", RECORD_KEY 'id'"
+                    if kind == "mor":
+                        options += ", MERGE_ON_READ true"
+                return f"ATTACH {literal(uri)} AS ddl (TYPE hudi{options});"
+
+            for kind, action in [("cow", "commit"), ("mor", "deltacommit")]:
+                records = "ddl.main.records"
+                schema = f"CREATE TABLE {records} (id BIGINT, label VARCHAR);"
+                read_only = secret("READ_")
+                create_uri = f"{root}/create-{kind}"
+                ctas_uri = f"{root}/ctas-{kind}"
+                neighbor_uri = ctas_uri + "-neighbor"
+                create = write_attachment(create_uri, kind, create=True)
+                ctas = write_attachment(ctas_uri, kind, create=True)
+                neighbor = write_attachment(neighbor_uri, kind, create=True)
+                stats = f"SELECT count(*) FROM hudi_commits({literal(ctas_uri)}) WHERE action = '{action}';"
+                reject(f"{create} {schema}", "403", read_only)
+                expect(f"{create} {schema} SELECT count(*) FROM {records};", "0")
+                expect(
+                    f"{write_attachment(create_uri, kind)} INSERT INTO {records} VALUES (1, 'created'); "
+                    f"SELECT id, label FROM {records};",
+                    "1,created",
+                )
+                drop_create = f"{write_attachment(create_uri, kind)} DROP TABLE {records};"
+                reject(drop_create, "403", read_only)
+                expect(f"SELECT id, label FROM hudi_scan({literal(create_uri)});", "1,created", initialization=read_only)
+                expect(drop_create)
+                reject(f"SELECT * FROM hudi_scan({literal(create_uri)});", "hudi_scan")
+                expect(f"{create} {schema} DROP TABLE {records};")
+
+                # A failed first commit must leave neither a table nor a
+                # reservation that would block a retry of the same path.
+                reject(
+                    f"{ctas} CREATE TABLE {records} AS SELECT NULL::BIGINT AS id, 'bad' AS label;",
+                    "failed to create Hudi table",
+                )
+                reject(f"SELECT * FROM hudi_scan({literal(ctas_uri)});", "hudi_scan")
+                expect(
+                    f"{ctas} CREATE TABLE {records} AS "
+                    f"SELECT i AS id, 'ctas' AS label FROM range(1, 4099) AS r(i); "
+                    f"SELECT count(*), sum(id) FROM {records}; {stats}",
+                    "4098,8398851", "1",
+                )
+                reject(f"{ctas} {schema}", "target prefix is not empty")
+                expect(f"{ctas} {schema.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS')}")
+                expect(stats, "1")
+                expect(f"{neighbor} {schema} INSERT INTO {records} VALUES (7, 'neighbor');")
+                expect(f"{write_attachment(ctas_uri, kind)} DROP TABLE {records};")
+                expect(f"SELECT id, label FROM hudi_scan({literal(neighbor_uri)});", "7,neighbor")
+                expect(f"{write_attachment(neighbor_uri, kind)} DROP TABLE {records};")
+                expect(f"{ctas} {schema} DROP TABLE {records};")
+                reject(f"{write_attachment(root + '/' + kind, kind)} DROP TABLE {records};", "created by DuckDB")
+
+                print(f"{kind}: Silo CREATE, CTAS, DROP, failed CTAS retry, and prefix isolation verified")
         else:
             assert not Path(missing).exists()
 

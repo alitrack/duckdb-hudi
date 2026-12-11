@@ -106,9 +106,13 @@ typedef enum HudiWriteOperation {
 int hudi_table_write(const char *path, const char *const *secret_keys, const char *const *secret_values,
                      size_t secret_count, const struct ArrowSchema *schema, struct ArrowArray *array, int operation,
                      const char *expected_snapshot);
-int hudi_table_drop(const char *path);
-int hudi_table_create(const char *path, const char *key, bool merge_on_read, const struct ArrowSchema *schema,
+int hudi_table_drop(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                    size_t secret_count);
+int hudi_table_create(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                      size_t secret_count, const char *key, bool merge_on_read, const struct ArrowSchema *schema,
                       struct ArrowArray *array);
+int hudi_s3_table_exists(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                         size_t secret_count, bool *exists);
 int hudi_table_compact(const char *path, const char *const *secret_keys, const char *const *secret_values,
                        size_t secret_count, uint64_t *file_groups);
 int hudi_table_write_layout(const HudiTable *table, char **record_key, char **ordering_fields);

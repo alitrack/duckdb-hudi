@@ -19,7 +19,9 @@ void CheckHudiWriteTarget(ClientContext &context, const string &path);
 PhysicalOperator &PlanHudiWrite(PhysicalPlanGenerator &planner, PhysicalOperator &source, const string &path,
                                 vector<string> names, HudiWriteOperation operation, string snapshot = "",
                                 HudiCreateOptions create = {});
-void CreateHudiLocalTable(ClientContext &context, const string &path, const HudiCreateOptions &create,
-                          const vector<LogicalType> &types, const vector<string> &names);
+void CreateHudiTable(ClientContext &context, const string &path, const HudiCreateOptions &create,
+                     const vector<LogicalType> &types, const vector<string> &names);
+void DropHudiTable(ClientContext &context, const string &path);
+bool HudiTableExists(ClientContext &context, const string &path);
 
 } // namespace duckdb

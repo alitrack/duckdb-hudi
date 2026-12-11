@@ -414,12 +414,12 @@ fn remote_object_store(
 // hudi-rs locks individual timeline operations, but eager rollback also
 // requires exclusive access across open and append. Prevent overlapping COPY
 // writes through this library; deployments still need one writer per table.
-struct CopyWriteLease(String);
+pub(crate) struct CopyWriteLease(String);
 
 static ACTIVE_COPY_WRITES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 impl CopyWriteLease {
-    fn acquire(table: String) -> Result<Self, String> {
+    pub(crate) fn acquire(table: String) -> Result<Self, String> {
         let mut active = ACTIVE_COPY_WRITES
             .get_or_init(Mutex::default)
             .lock()
@@ -441,11 +441,15 @@ impl Drop for CopyWriteLease {
     }
 }
 
-fn bind_write_target(
-    target: &str,
-    secret: &[(String, String)],
-) -> Result<(TableBuilder, CopyWriteLease), String> {
-    let (uri, store, identity) = if target.starts_with("s3://") {
+pub(crate) struct S3WriteTarget {
+    pub(crate) uri: Url,
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) prefix: ObjectPath,
+    pub(crate) identity: String,
+}
+
+impl S3WriteTarget {
+    pub(crate) fn bind(target: &str, secret: &[(String, String)]) -> Result<Self, String> {
         let uri = Url::parse(target).map_err(|_| "invalid s3:// table URI")?;
         let bucket = s3_bucket(&uri).ok_or("s3:// table URI requires a bucket")?;
         if !uri.username().is_empty()
@@ -475,7 +479,28 @@ fn bind_write_target(
         if target.strip_suffix('/').unwrap_or(target) != identity {
             return Err("Hudi COPY requires a canonical s3:// table URI".to_string());
         }
-        (uri, Some(Arc::from(store)), identity.to_string())
+        Ok(Self {
+            uri,
+            store: Arc::from(store),
+            prefix: path,
+            identity: identity.to_string(),
+        })
+    }
+
+    pub(crate) fn builder(&self) -> TableBuilder {
+        TableBuilder::from_base_uri(self.uri.as_str()).with_object_store(self.store.clone())
+    }
+}
+
+fn bind_write_target(
+    target: &str,
+    secret: &[(String, String)],
+) -> Result<(TableBuilder, CopyWriteLease), String> {
+    if target.starts_with("s3://") {
+        let target = S3WriteTarget::bind(target, secret)?;
+        let lease = CopyWriteLease::acquire(target.identity.clone())?;
+        runtime().block_on(crate::s3_ddl::check_writable(&target))?;
+        Ok((target.builder(), lease))
     } else {
         let path = std::fs::canonicalize(target).map_err(|e| e.to_string())?;
         let uri = Url::from_directory_path(path)
@@ -483,15 +508,9 @@ fn bind_write_target(
         if uri.host().is_some() {
             return Err("Hudi COPY requires a local table path".to_string());
         }
-        let identity = uri.to_string();
-        (uri, None, identity)
-    };
-    let lease = CopyWriteLease::acquire(identity)?;
-    let mut builder = TableBuilder::from_base_uri(uri.as_str());
-    if let Some(store) = store {
-        builder = builder.with_object_store(store);
+        let lease = CopyWriteLease::acquire(uri.to_string())?;
+        Ok((TableBuilder::from_base_uri(uri.as_str()), lease))
     }
-    Ok((builder, lease))
 }
 
 pub fn compact_table(target: &str, secret: &[(String, String)]) -> Result<u64, String> {
@@ -612,35 +631,14 @@ pub fn write_table(
     })
 }
 
-/// Build a new local table privately and publish it with a directory rename
-/// after its first commit (for CTAS). The target must be unused.
-pub fn create_local_table(
+pub fn create_table(
     target: &str,
+    secret: &[(String, String)],
     key: &str,
     merge_on_read: bool,
     schema: &Schema,
     rows: Option<RecordBatch>,
 ) -> Result<(), String> {
-    use hudi::config::table::TableTypeValue;
-    use std::path::Path;
-
-    let target = Path::new(target);
-    let name = target
-        .file_name()
-        .ok_or("Hudi CREATE requires a new directory path")?;
-    let parent = target
-        .parent()
-        .ok_or("Hudi CREATE requires an absolute local path")?;
-    if !target.is_absolute() {
-        return Err("Hudi CREATE requires an absolute local path".into());
-    }
-    let parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
-    let target = parent.join(name);
-    let identity = Url::from_directory_path(&target).map_err(|_| "invalid Hudi directory")?;
-    let _lease = CopyWriteLease::acquire(identity.to_string())?;
-    if std::fs::symlink_metadata(&target).is_ok() {
-        return Err("Hudi CREATE target already exists".into());
-    }
     let field = schema.field_with_name(key).map_err(|e| e.to_string())?;
     if !matches!(
         field.data_type(),
@@ -675,27 +673,71 @@ pub fn create_local_table(
         }
     }
     let schema = arrow_avro::schema::AvroSchema::try_from(schema).map_err(|e| e.to_string())?;
+    if target.starts_with("s3://") {
+        let target = S3WriteTarget::bind(target, secret)?;
+        return crate::s3_ddl::create(target, key, merge_on_read, schema.json_string, rows);
+    }
+    create_local_table(target, key, merge_on_read, schema.json_string, rows)
+}
+
+pub(crate) async fn bootstrap_table(
+    uri: &Url,
+    key: &str,
+    merge_on_read: bool,
+    avro: String,
+) -> Result<Table, String> {
+    use hudi::config::table::TableTypeValue;
+    let kind = if merge_on_read {
+        TableTypeValue::MergeOnRead
+    } else {
+        TableTypeValue::CopyOnWrite
+    };
+    Table::create(uri.as_str())
+        .with_table_name("records")
+        .with_table_type(kind)
+        .with_record_key_fields([key])
+        .with_option("hoodie.table.create.schema", avro)
+        .with_option("hoodie.table.duckdb.created", "true")
+        .create()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Publish a local table with a directory rename after any first commit.
+fn create_local_table(
+    target: &str,
+    key: &str,
+    merge_on_read: bool,
+    avro: String,
+    rows: Option<RecordBatch>,
+) -> Result<(), String> {
+    use std::path::Path;
+
+    let target = Path::new(target);
+    let name = target
+        .file_name()
+        .ok_or("Hudi CREATE requires a new directory path")?;
+    let parent = target
+        .parent()
+        .ok_or("Hudi CREATE requires an absolute local path")?;
+    if !target.is_absolute() {
+        return Err("Hudi CREATE requires an absolute local path".into());
+    }
+    let parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    let target = parent.join(name);
+    let identity = Url::from_directory_path(&target).map_err(|_| "invalid Hudi directory")?;
+    let _lease = CopyWriteLease::acquire(identity.to_string())?;
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err("Hudi CREATE target already exists".into());
+    }
     let stage = tempfile::Builder::new()
         .prefix(".duckdb-hudi-create-")
         .tempdir_in(&parent)
         .map_err(|e| e.to_string())?;
     let uri =
         Url::from_directory_path(stage.path()).map_err(|_| "invalid Hudi staging directory")?;
-    let kind = if merge_on_read {
-        TableTypeValue::MergeOnRead
-    } else {
-        TableTypeValue::CopyOnWrite
-    };
     runtime().block_on(async {
-        let mut table = Table::create(uri.as_str())
-            .with_table_name("records")
-            .with_table_type(kind)
-            .with_record_key_fields([key])
-            .with_option("hoodie.table.create.schema", schema.json_string)
-            .with_option("hoodie.table.duckdb.created", "true")
-            .create()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut table = bootstrap_table(&uri, key, merge_on_read, avro).await?;
         if let Some(rows) = rows.filter(|rows| rows.num_rows() > 0) {
             table.append([rows]).await.map_err(|e| e.to_string())?;
         }
@@ -707,7 +749,26 @@ pub fn create_local_table(
     std::fs::rename(stage.path(), target).map_err(|e| e.to_string())
 }
 
-pub fn drop_local_table(target: &str) -> Result<(), String> {
+pub fn drop_table(target: &str, secret: &[(String, String)]) -> Result<(), String> {
+    if target.starts_with("s3://") {
+        return crate::s3_ddl::drop(S3WriteTarget::bind(target, secret)?);
+    }
+    drop_local_table(target)
+}
+
+pub(crate) fn check_table_owner(table: &Table) -> Result<(), String> {
+    if table
+        .hudi_options()
+        .get("hoodie.table.duckdb.created")
+        .map(String::as_str)
+        != Some("true")
+    {
+        return Err("Hudi DROP requires a table created by DuckDB".to_string());
+    }
+    Ok(())
+}
+
+fn drop_local_table(target: &str) -> Result<(), String> {
     let path = std::path::Path::new(target);
     let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !path.is_absolute() || !metadata.file_type().is_dir() {
@@ -716,15 +777,7 @@ pub fn drop_local_table(target: &str) -> Result<(), String> {
     let (mut builder, _lease) = bind_write_target(target, &[])?;
     runtime().block_on(async {
         let table = builder.build().await.map_err(|e| e.to_string())?;
-        if table
-            .hudi_options()
-            .get("hoodie.table.duckdb.created")
-            .map(String::as_str)
-            != Some("true")
-        {
-            return Err("Hudi DROP requires a table created by DuckDB".to_string());
-        }
-        Ok(())
+        check_table_owner(&table)
     })?;
     let parent = path
         .parent()

@@ -4,7 +4,6 @@
 #include "hudi_scan.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
-#include "duckdb/common/file_system.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
@@ -150,8 +149,7 @@ public:
 			lock_guard<mutex> guard(table_lock);
 			if (!table && transaction.HasContext() && !create.key.empty()) {
 				auto &context = transaction.GetContext();
-				auto &fs = FileSystem::GetFileSystem(context);
-				if (fs.FileExists(fs.JoinPath(path, ".hoodie/hoodie.properties"))) {
+				if (HudiTableExists(context, path)) {
 					LoadTable(context);
 				}
 			}
@@ -177,20 +175,21 @@ public:
 	optional_ptr<CatalogEntry> CreateTable(CatalogTransaction transaction, BoundCreateTableInfo &bound) override {
 		lock_guard<mutex> guard(table_lock);
 		auto &info = bound.Base();
-		if (table && info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+		auto &context = transaction.GetContext();
+		if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT &&
+		    (table || (!create.key.empty() && HudiTableExists(context, path)))) {
 			return nullptr;
 		}
-		auto &context = transaction.GetContext();
 		ValidateCreate(context, info);
-		CreateHudiLocalTable(context, path, create, info.columns.GetColumnTypes(), info.columns.GetColumnNames());
+		CreateHudiTable(context, path, create, info.columns.GetColumnTypes(), info.columns.GetColumnNames());
 		LoadTable(context);
 		return table.get();
 	}
 
 	void ValidateCreate(ClientContext &context, CreateTableInfo &info) {
 		CheckHudiWriteTarget(context, path);
-		if (create.key.empty() || info.GetTableName() != "records" || path.rfind("s3://", 0) == 0) {
-			throw NotImplementedException("CREATE requires a new local Hudi attachment with a RECORD_KEY option");
+		if (create.key.empty() || info.GetTableName() != "records") {
+			throw NotImplementedException("CREATE requires a new Hudi attachment with a RECORD_KEY option");
 		}
 		if (!info.constraints.empty() || !info.partition_keys.empty() || !info.sort_keys.empty() ||
 		    !info.options.empty() || info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
@@ -215,8 +214,8 @@ public:
 		RejectDDL();
 	}
 	void DropEntry(ClientContext &context, DropInfo &info) override {
-		if (info.type != CatalogType::TABLE_ENTRY || path.rfind("s3://", 0) == 0) {
-			throw NotImplementedException("DROP is supported only for local tables created by DuckDB");
+		if (info.type != CatalogType::TABLE_ENTRY) {
+			throw NotImplementedException("DROP is supported only for tables created by DuckDB");
 		}
 		CheckHudiWriteTarget(context, path);
 		lock_guard<mutex> guard(table_lock);
@@ -226,9 +225,7 @@ public:
 		// Reserve before committing the drop so moving the entry cannot fail
 		// allocating memory afterward. Already bound plans retain a valid entry.
 		retired.reserve(retired.size() + 1);
-		if (hudi_table_drop(path.c_str()) != 0) {
-			ThrowHudiError("failed to drop Hudi table");
-		}
+		DropHudiTable(context, path);
 		retired.push_back(std::move(table));
 		version++;
 	}
@@ -452,9 +449,6 @@ public:
 			}
 			if (!create.key.empty()) {
 				CheckHudiWriteTarget(context, info.path);
-				if (info.path.rfind("s3://", 0) == 0) {
-					throw NotImplementedException("Creating a Hudi table is supported only on local storage");
-				}
 			} else if (!options.options.empty()) {
 				throw InvalidInputException("Hudi creation requires a nonempty RECORD_KEY");
 			}
