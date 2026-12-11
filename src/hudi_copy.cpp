@@ -177,22 +177,45 @@ void FinalizeCopy(ClientContext &context, FunctionData &bind_data, GlobalFunctio
 unique_ptr<FunctionData> BindHudiCopy(ClientContext &context, CopyFunctionBindInput &input,
                                       const vector<Identifier> &names, const vector<LogicalType> &types) {
 	CheckHudiWriteTarget(context, input.info.file_path);
+
 	auto &options = input.info.options;
 	auto hms_mode = options.find("hms_copy_on_write_only");
-	auto hms_insert = hms_mode != options.end();
-	if (!input.info.parsed_options.empty() || options.size() != (hms_insert ? 1 : 0)) {
-		throw BinderException("Invalid options for binding a Hudi catalog append");
-	}
+	const bool from_hms = hms_mode != options.end();
+	auto operation = options.find("hms_operation");
+	auto snapshot = options.find("hms_snapshot");
 	auto data = make_uniq<HudiCopyBindData>(vector<LogicalType> {}, vector<string> {});
-	if (hms_insert) {
+	if (!input.info.parsed_options.empty() || (!from_hms && !options.empty())) {
+		throw BinderException("Invalid options for binding a Hudi catalog write");
+	}
+	if (from_hms) {
 		if (hms_mode->second.size() != 1 || hms_mode->second[0].IsNull()) {
-			throw BinderException("Expected one boolean for the HMS Hudi append mode");
+			throw BinderException("Expected one boolean for the HMS Hudi write mode");
 		}
 		data->cow_only = hms_mode->second[0].GetValue<bool>();
+		if (options.size() != 1) {
+			if (options.size() != 3 || operation == options.end() || snapshot == options.end() ||
+			    operation->second.size() != 1 || operation->second[0].IsNull() ||
+			    snapshot->second.size() != 1 || snapshot->second[0].IsNull()) {
+				throw BinderException("HMS Hudi UPDATE and DELETE require an operation and source snapshot");
+			}
+			auto action = operation->second[0].GetValue<string>();
+			if (action == "update") {
+				data->operation = HUDI_UPDATE;
+			} else if (action == "delete") {
+				data->operation = HUDI_DELETE;
+			} else {
+				throw BinderException("Invalid Hudi catalog write operation");
+			}
+			data->snapshot = snapshot->second[0].GetValue<string>();
+			// The kernel rejects an unknown snapshot if rows reach the commit path.
+			if (data->snapshot.empty()) {
+				throw TransactionException("Hudi UPDATE and DELETE require a known source snapshot");
+			}
+		}
 	}
 	for (idx_t i = 0; i < names.size(); i++) {
 		const auto &name = names[i].GetIdentifierName();
-		if (hms_insert && StringUtil::StartsWith(StringUtil::Lower(name), "_hoodie_")) {
+		if (from_hms && StringUtil::StartsWith(StringUtil::Lower(name), "_hoodie_")) {
 			data->metadata_columns.push_back(i);
 			continue;
 		}
