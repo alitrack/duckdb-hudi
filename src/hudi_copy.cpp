@@ -8,6 +8,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -37,15 +38,19 @@ struct HudiCopyBindData : public FunctionData {
 	HudiWriteOperation operation;
 	string snapshot;
 	HudiCreateOptions create;
+	vector<column_t> data_columns;
+	vector<column_t> metadata_columns;
+	bool cow_only = false;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<HudiCopyBindData>(types, names, operation, snapshot, create);
+		return make_uniq<HudiCopyBindData>(*this);
 	}
 
 	bool Equals(const FunctionData &other) const override {
 		auto &data = other.Cast<HudiCopyBindData>();
 		return types == data.types && names == data.names && operation == data.operation && snapshot == data.snapshot &&
-		       create.key == data.create.key && create.merge_on_read == data.create.merge_on_read;
+		       create.key == data.create.key && create.merge_on_read == data.create.merge_on_read &&
+		       data_columns == data.data_columns && metadata_columns == data.metadata_columns && cow_only == data.cow_only;
 	}
 };
 
@@ -111,12 +116,26 @@ unique_ptr<GlobalFunctionData> InitializeCopy(ClientContext &context, FunctionDa
 	return make_uniq<HudiCopyState>(data, context.GetClientProperties(), path);
 }
 
-void CopySink(ExecutionContext &, FunctionData &, GlobalFunctionData &global, LocalFunctionData &, DataChunk &chunk) {
+void CopySink(ExecutionContext &, FunctionData &bind_data, GlobalFunctionData &global, LocalFunctionData &,
+              DataChunk &chunk) {
 	auto &appender = global.Cast<HudiCopyState>().appender;
 	if (chunk.size() > MAX_APPEND_ROWS - appender.RowCount()) {
 		throw InvalidInputException("Hudi COPY is limited to %llu rows per commit", MAX_APPEND_ROWS);
 	}
-	appender.Append(chunk, 0, chunk.size(), chunk.size());
+	auto &data = bind_data.Cast<HudiCopyBindData>();
+	if (data.metadata_columns.empty()) {
+		appender.Append(chunk, 0, chunk.size(), chunk.size());
+	} else {
+		for (auto index : data.metadata_columns) {
+			if (VectorOperations::HasNotNull(chunk.data[index])) {
+				throw InvalidInputException("Hudi metadata columns cannot be supplied by an INSERT");
+			}
+		}
+		DataChunk projection;
+		projection.InitializeEmpty(data.types);
+		projection.ReferenceColumns(chunk, data.data_columns);
+		appender.Append(projection, 0, projection.size(), projection.size());
+	}
 	if (appender.ByteSize() > MAX_APPEND_BYTES) {
 		throw InvalidInputException("Hudi COPY is limited to 64 MiB of Arrow data per commit");
 	}
@@ -149,10 +168,39 @@ void FinalizeCopy(ClientContext &context, FunctionData &bind_data, GlobalFunctio
 	}
 	if (hudi_table_write(state.path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size(),
 	                     &schema.arrow_schema, &array.arrow_array, data.operation,
-	                     data.snapshot.empty() ? nullptr : data.snapshot.c_str()) != 0) {
+	                     data.snapshot.empty() ? nullptr : data.snapshot.c_str(), data.cow_only) != 0) {
 		ThrowHudiError(data.operation == HUDI_APPEND ? "failed to append to Hudi table"
 		                                             : "failed to mutate Hudi table");
 	}
+}
+
+unique_ptr<FunctionData> BindHudiCopy(ClientContext &context, CopyFunctionBindInput &input,
+                                      const vector<Identifier> &names, const vector<LogicalType> &types) {
+	CheckHudiWriteTarget(context, input.info.file_path);
+	auto &options = input.info.options;
+	auto hms_mode = options.find("hms_copy_on_write_only");
+	auto hms_insert = hms_mode != options.end();
+	if (!input.info.parsed_options.empty() || options.size() != (hms_insert ? 1 : 0)) {
+		throw BinderException("Invalid options for binding a Hudi catalog append");
+	}
+	auto data = make_uniq<HudiCopyBindData>(vector<LogicalType> {}, vector<string> {});
+	if (hms_insert) {
+		if (hms_mode->second.size() != 1 || hms_mode->second[0].IsNull()) {
+			throw BinderException("Expected one boolean for the HMS Hudi append mode");
+		}
+		data->cow_only = hms_mode->second[0].GetValue<bool>();
+	}
+	for (idx_t i = 0; i < names.size(); i++) {
+		const auto &name = names[i].GetIdentifierName();
+		if (hms_insert && StringUtil::StartsWith(StringUtil::Lower(name), "_hoodie_")) {
+			data->metadata_columns.push_back(i);
+			continue;
+		}
+		data->data_columns.push_back(i);
+		data->names.push_back(name);
+		data->types.push_back(types[i]);
+	}
+	return std::move(data);
 }
 
 BoundStatement PlanCopy(Binder &binder, CopyStatement &statement) {
@@ -160,15 +208,10 @@ BoundStatement PlanCopy(Binder &binder, CopyStatement &statement) {
 	if (!info.options.empty() || !info.parsed_options.empty()) {
 		throw BinderException("Hudi COPY supports only FORMAT HUDI");
 	}
-	CheckHudiWriteTarget(binder.context, info.file_path);
-
 	auto source = binder.Bind(*info.select_statement);
 	QueryResult::DeduplicateColumns(source.names);
-	vector<string> names;
-	for (const auto &name : source.names) {
-		names.push_back(name.GetIdentifierName());
-	}
-	auto data = make_uniq<HudiCopyBindData>(source.types, std::move(names));
+	CopyFunctionBindInput bind_input(info);
+	auto data = BindHudiCopy(binder.context, bind_input, source.names, source.types);
 
 	// Hudi owns the target directory and its files. Use COPY's sink without
 	// directory setup, temp-file moves or output partitioning.
@@ -243,6 +286,7 @@ void RunCompact(ClientContext &context, TableFunctionInput &input, DataChunk &ou
 CopyFunction HudiCopyFunction() {
 	CopyFunction function("hudi");
 	function.plan = PlanCopy;
+	function.copy_to_bind = BindHudiCopy;
 	function.copy_to_initialize_global = InitializeCopy;
 	function.copy_to_initialize_local = [](ExecutionContext &, FunctionData &) -> unique_ptr<LocalFunctionData> {
 		return make_uniq<LocalFunctionData>();
