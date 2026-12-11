@@ -13,14 +13,14 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use arrow::array::RecordBatchReader;
+use arrow::array::{RecordBatchReader, StructArray};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::error::ArrowError;
-use arrow::ffi::FFI_ArrowSchema;
+use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use futures::future::{AbortHandle, Aborted};
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{BoxStream, Fuse, StreamExt};
 use futures::FutureExt;
 use hudi::table::ReadOptions;
 use tokio::sync::Semaphore;
@@ -88,6 +88,149 @@ unsafe fn optional_slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     } else {
         std::slice::from_raw_parts(ptr, len)
     }
+}
+
+unsafe fn read_secret_fields(
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+) -> Result<Vec<(String, String)>, String> {
+    let keys = optional_slice(keys, count);
+    let values = optional_slice(values, count);
+    if keys.len() != count || values.len() != count {
+        return Err("secret_keys or secret_values is null".into());
+    }
+    keys.iter()
+        .zip(values)
+        .map(|(&key, &value)| {
+            Ok((
+                required_str(key, "secret field name")?.to_string(),
+                required_str(value, "secret field value")?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Apply a DuckDB Arrow batch to an existing local or S3 Hudi table.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_write(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+    schema: *const FFI_ArrowSchema,
+    array: *mut FFI_ArrowArray,
+    operation: i32,
+    expected_snapshot: *const c_char,
+    cow_only: bool,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        let schema = schema.as_ref().ok_or("missing Arrow schema")?;
+        if array.is_null() {
+            return Err("missing Arrow array".to_string());
+        }
+        let schema_ref = Arc::new(Schema::try_from(schema).map_err(|e| e.to_string())?);
+        let data = from_ffi(FFI_ArrowArray::from_raw(array), schema).map_err(|e| e.to_string())?;
+        let batch = RecordBatch::try_new(schema_ref, StructArray::from(data).columns().to_vec())
+            .map_err(|e| e.to_string())?;
+        kernel::write_table(
+            path,
+            &secret,
+            batch,
+            operation,
+            optional_string(expected_snapshot, "expected snapshot")?,
+            cow_only,
+        )
+    })
+}
+
+/// Create a table, optionally with the first batch of rows.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_create(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+    key: *const c_char,
+    merge_on_read: bool,
+    schema: *const FFI_ArrowSchema,
+    array: *mut FFI_ArrowArray,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let key = required_str(key, "record key")?;
+        let schema = schema.as_ref().ok_or("missing Arrow schema")?;
+        let schema_ref = Arc::new(Schema::try_from(schema).map_err(|e| e.to_string())?);
+        let rows = if array.is_null() {
+            None
+        } else {
+            let data =
+                from_ffi(FFI_ArrowArray::from_raw(array), schema).map_err(|e| e.to_string())?;
+            Some(
+                RecordBatch::try_new(
+                    schema_ref.clone(),
+                    StructArray::from(data).columns().to_vec(),
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        };
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        kernel::create_table(path, &secret, key, merge_on_read, &schema_ref, rows)
+    })
+}
+
+/// Remove a Hudi table owned by DuckDB.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_drop(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        kernel::drop_table(path, &secret)
+    })
+}
+
+/// Check only the canonical properties object using the matching S3 secret.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_s3_table_exists(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+    exists: *mut bool,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        let target = kernel::S3WriteTarget::bind(path, &secret)?;
+        *exists.as_mut().ok_or("missing Hudi table exists output")? =
+            crate::s3_ddl::exists(&target)?;
+        Ok(())
+    })
+}
+
+/// Run one Hudi table compaction, returning the number of compacted groups.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_compact(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+    file_groups: *mut u64,
+) -> i32 {
+    guarded(|| {
+        let path = required_str(path, "table path")?;
+        let out = file_groups.as_mut().ok_or("missing compaction output")?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
+        *out = kernel::compact_table(path, &secret)?;
+        Ok(())
+    })
 }
 
 unsafe fn optional_string(ptr: *const c_char, what: &str) -> Result<Option<String>, String> {
@@ -178,21 +321,7 @@ pub unsafe extern "C" fn hudi_table_open_with_io(
         }
         let uri = required_str(uri, "table uri")?.to_string();
         let hudi_options = optional_string(hudi_options, "hudi_option")?;
-        let keys = optional_slice(secret_keys, secret_count);
-        let values = optional_slice(secret_values, secret_count);
-        if keys.len() != secret_count || values.len() != secret_count {
-            return Err("hudi_table_open_with_io: secret_keys or secret_values is null".into());
-        }
-        let secret = keys
-            .iter()
-            .zip(values)
-            .map(|(&key, &value)| {
-                Ok((
-                    required_str(key, "secret field name")?.to_string(),
-                    required_str(value, "secret field value")?.to_string(),
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
         let io = io.with_secret(secret);
         let opened = kernel::open_table(&uri, hudi_options, Some(io))?;
         *through_io = i32::from(opened.engine_io);
@@ -272,6 +401,27 @@ pub unsafe extern "C" fn hudi_table_snapshot_id(
         let text = kernel::table_snapshot_id(&table.opened.table);
         let c = CString::new(text.replace('\0', "\\0")).map_err(|e| format!("hudi: {e}"))?;
         *out = c.into_raw();
+        Ok(())
+    })
+}
+
+/// Fetch the record key and ordering fields for a writable Hudi attachment.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_table_write_layout(
+    table: *const HudiTable,
+    record_key: *mut *mut c_char,
+    ordering_fields: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        let table = table.as_ref().ok_or("missing Hudi table")?;
+        if record_key.is_null() || ordering_fields.is_null() {
+            return Err("missing Hudi write layout outputs".to_string());
+        }
+        let (key, ordering) = kernel::write_layout(&table.opened.table)?;
+        let key = CString::new(key).map_err(|e| e.to_string())?;
+        let ordering = CString::new(ordering).map_err(|e| e.to_string())?;
+        *record_key = key.into_raw();
+        *ordering_fields = ordering.into_raw();
         Ok(())
     })
 }
@@ -777,7 +927,7 @@ type SliceStream = BoxStream<'static, hudi::error::Result<RecordBatch>>;
 /// so the stream's schema reports those encodings before any batch is handed
 /// out, and later batches are cast to the same schema.
 struct SliceBatchReader {
-    stream: SliceStream,
+    stream: Fuse<SliceStream>,
     schema: SchemaRef,
     pending: Option<Result<RecordBatch, ArrowError>>,
 }
@@ -796,7 +946,8 @@ impl SliceBatchReader {
         Ok(Self::from_stream(stream, projected).await)
     }
 
-    async fn from_stream(mut stream: SliceStream, projected: SchemaRef) -> Self {
+    async fn from_stream(stream: SliceStream, projected: SchemaRef) -> Self {
+        let mut stream = stream.fuse();
         let first = match std::panic::AssertUnwindSafe(stream.next())
             .catch_unwind()
             .await
@@ -829,7 +980,7 @@ impl SliceBatchReader {
     }
 
     fn pull(
-        stream: &mut SliceStream,
+        stream: &mut Fuse<SliceStream>,
         schema: &SchemaRef,
         keep_encodings: bool,
     ) -> Option<Result<RecordBatch, ArrowError>> {

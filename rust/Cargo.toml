@@ -21,6 +21,7 @@ hudi = { git = "https://github.com/apache/hudi-rs", rev = "5d46686e5479ed5f5a986
 # `StatisticsContainer::from_parquet_metadata`.
 parquet = { version = "59", features = ["async"] }
 arrow = { version = "59", features = ["ffi"] }
+arrow-avro = { version = "59", default-features = false }
 arrow-cast = { version = "59", features = ["prettyprint"] }
 async-trait = "0.1"
 bytes = "1"
@@ -28,6 +29,7 @@ futures = "0.3"
 # Pulled in through hudi (arrow-avro). A static library cannot carry the link
 # flags for a system xz, so build it from source into the archive.
 liblzma-sys = { version = "0.4", features = ["static"] }
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 url = "2"
 

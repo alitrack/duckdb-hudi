@@ -11,6 +11,7 @@ extern "C" {
 #endif
 
 struct ArrowSchema;
+struct ArrowArray;
 struct ArrowArrayStream;
 
 typedef struct HudiTable HudiTable;
@@ -91,6 +92,30 @@ int hudi_read_sink_hint(const HudiReadSink *sink, uint64_t *size, int64_t *last_
 void hudi_read_sink_set_error(HudiReadSink *sink, const char *message, size_t len);
 
 const char *hudi_last_error(void);
+
+// Append one batch as one commit. Borrows the schema and takes ownership of the array
+// if it imports it. The caller releases the array if its release callback is still set.
+typedef enum HudiWriteOperation {
+	HUDI_APPEND = 0,
+	HUDI_UPDATE = 1,
+	HUDI_DELETE = 2,
+	HUDI_CREATE = 3,
+	HUDI_MERGE = 4
+} HudiWriteOperation;
+
+int hudi_table_write(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                     size_t secret_count, const struct ArrowSchema *schema, struct ArrowArray *array, int operation,
+                     const char *expected_snapshot, bool cow_only);
+int hudi_table_drop(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                    size_t secret_count);
+int hudi_table_create(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                      size_t secret_count, const char *key, bool merge_on_read, const struct ArrowSchema *schema,
+                      struct ArrowArray *array);
+int hudi_s3_table_exists(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                         size_t secret_count, bool *exists);
+int hudi_table_compact(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                       size_t secret_count, uint64_t *file_groups);
+int hudi_table_write_layout(const HudiTable *table, char **record_key, char **ordering_fields);
 
 int hudi_table_open(const char *uri, const char *hudi_options, HudiTable **out);
 // Takes ownership of `io->ctx` whether or not the open succeeds. When `io`
