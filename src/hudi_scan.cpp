@@ -1,6 +1,7 @@
 #include "hudi_scan.hpp"
 
 #include "hudi_arrow_reader.hpp"
+#include "hudi_catalog_scan_info.hpp"
 #include "hudi_table_cache.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -266,6 +267,9 @@ unique_ptr<HudiScanBindData> BindHudiAttachedScan(ClientContext &context, const 
 static unique_ptr<FunctionData> HudiScanBind(ClientContext &context, TableFunctionBindInput &input,
                                              vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<HudiScanBindData>();
+	if (auto catalog_info = dynamic_cast<HudiCatalogScanInfo *>(input.info.get())) {
+		result->catalog_entry = &catalog_info->table;
+	}
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
 		throw BinderException("hudi_scan: the table path (uri) is required");
 	}
@@ -406,7 +410,7 @@ static unique_ptr<GlobalTableFunctionState> HudiScanInitGlobal(ClientContext &co
 	};
 	for (auto column_position : output_columns) {
 		auto column_id = input.column_ids[column_position];
-		if ((!bind.attached || column_id != COLUMN_IDENTIFIER_ROW_ID) &&
+		if (column_id != COLUMN_IDENTIFIER_ROW_ID &&
 		    (IsVirtualColumn(column_id) || column_id >= bind.names.size())) {
 			result->output_to_stream.push_back(DConstants::INVALID_INDEX);
 			continue;
@@ -419,7 +423,8 @@ static unique_ptr<GlobalTableFunctionState> HudiScanInitGlobal(ClientContext &co
 	if (input.filters) {
 		for (auto &entry : *input.filters) {
 			auto column_id = input.column_ids[entry.GetIndex().GetIndex()];
-			if (IsVirtualColumn(column_id) || column_id >= bind.names.size()) {
+			if (column_id != COLUMN_IDENTIFIER_ROW_ID &&
+			    (IsVirtualColumn(column_id) || column_id >= bind.names.size())) {
 				throw InternalException("hudi_scan: a filter was pushed on a column the scan does not read");
 			}
 			result->filters.push_back(HudiScanFilter {entry.Filter(), stream_column(column_id)});
@@ -791,10 +796,36 @@ static unique_ptr<FunctionData> HudiScanDeserialize(Deserializer &deserializer, 
 static virtual_column_map_t HudiVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data) {
 	virtual_column_map_t result;
 	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
-	if (bind_data && bind_data->Cast<HudiScanBindData>().attached) {
+	auto bind = bind_data ? &bind_data->Cast<HudiScanBindData>() : nullptr;
+	if (bind && (bind->attached || bind->catalog_entry)) {
 		result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::VARCHAR)));
 	}
 	return result;
+}
+
+// Catalogs composing this scan with a writer need the snapshot of the bound handle, rather than a second lookup.
+static BindInfo HudiBindInfo(TableFunctionGetBindInfoInput &input) {
+	BindInfo info(ScanType::EXTERNAL);
+	if (!input.bind_data) {
+		return info;
+	}
+	auto &bind = input.bind_data->Cast<HudiScanBindData>();
+	info.InsertOption("hudi_snapshot", Value(bind.snapshot_id));
+
+	char *raw_key = nullptr;
+	char *raw_ordering = nullptr;
+	if (hudi_table_write_layout(bind.table->handle->ptr, &raw_key, &raw_ordering) == 0) {
+		unique_ptr<char, decltype(&hudi_string_free)> key(raw_key, hudi_string_free);
+		unique_ptr<char, decltype(&hudi_string_free)> ordering(raw_ordering, hudi_string_free);
+		vector<Value> protected_columns {Value(key.get())};
+		for (const auto &column : StringUtil::Split(ordering.get(), ',')) {
+			if (!column.empty()) {
+				protected_columns.emplace_back(column);
+			}
+		}
+		info.InsertOption("hudi_write_protected_columns", Value::LIST(LogicalType::VARCHAR, std::move(protected_columns)));
+	}
+	return info;
 }
 
 TableFunction HudiReadFunction() {
@@ -817,6 +848,7 @@ TableFunction HudiReadFunction() {
 	function.cardinality = HudiScanCardinality;
 	function.statistics = HudiScanStatistics;
 	function.get_virtual_columns = HudiVirtualColumns;
+	function.get_bind_info = HudiBindInfo;
 	function.get_table_entry = [](optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry> {
 		return bind_data ? bind_data->Cast<HudiScanBindData>().catalog_entry : nullptr;
 	};
