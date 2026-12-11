@@ -20,7 +20,7 @@ use arrow::ffi::FFI_ArrowSchema;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use futures::future::{AbortHandle, Aborted};
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{BoxStream, Fuse, StreamExt};
 use futures::FutureExt;
 use hudi::table::ReadOptions;
 use tokio::sync::Semaphore;
@@ -777,7 +777,7 @@ type SliceStream = BoxStream<'static, hudi::error::Result<RecordBatch>>;
 /// so the stream's schema reports those encodings before any batch is handed
 /// out, and later batches are cast to the same schema.
 struct SliceBatchReader {
-    stream: SliceStream,
+    stream: Fuse<SliceStream>,
     schema: SchemaRef,
     pending: Option<Result<RecordBatch, ArrowError>>,
 }
@@ -796,7 +796,9 @@ impl SliceBatchReader {
         Ok(Self::from_stream(stream, projected).await)
     }
 
-    async fn from_stream(mut stream: SliceStream, projected: SchemaRef) -> Self {
+    async fn from_stream(stream: SliceStream, projected: SchemaRef) -> Self {
+        // The first pull can reach EOF for a slice with no surviving rows.
+        let mut stream = stream.fuse();
         let first = match std::panic::AssertUnwindSafe(stream.next())
             .catch_unwind()
             .await
@@ -829,7 +831,7 @@ impl SliceBatchReader {
     }
 
     fn pull(
-        stream: &mut SliceStream,
+        stream: &mut Fuse<SliceStream>,
         schema: &SchemaRef,
         keep_encodings: bool,
     ) -> Option<Result<RecordBatch, ArrowError>> {
@@ -1217,6 +1219,25 @@ mod tests {
         let open = start(&plan, 0, &columns);
         unsafe { hudi_plan_free(Box::into_raw(plan)) };
         assert_eq!(take_keys(open), Ok(expected));
+    }
+
+    #[test]
+    fn slice_reader_does_not_poll_the_stream_after_eof() {
+        let (schema, batch) = one_batch();
+        for first_batch in [None, Some(batch)] {
+            let expect_batch = first_batch.is_some();
+            let stream = futures::stream::unfold(first_batch, |batch| async {
+                batch.map(|batch| (Ok(batch), None))
+            })
+            .boxed();
+            let mut reader = kernel::runtime()
+                .block_on(SliceBatchReader::from_stream(stream, Arc::clone(&schema)));
+            if expect_batch {
+                assert_eq!(reader.next().unwrap().unwrap().num_rows(), 3);
+            }
+            assert!(reader.next().is_none());
+            assert!(reader.next().is_none());
+        }
     }
 
     #[test]
