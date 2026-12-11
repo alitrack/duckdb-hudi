@@ -7,6 +7,7 @@
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
@@ -51,10 +52,15 @@ struct HudiCopyState : public GlobalFunctionData {
 	string path;
 };
 
+bool IsS3Target(const string &path) {
+	return StringUtil::StartsWith(path, "s3://");
+}
+
 void CheckTarget(ClientContext &context, const string &path) {
-	if (path.find('\0') != string::npos || path.compare(0, 2, "//") == 0 || path.compare(0, 2, "\\\\") == 0 ||
-	    !std::filesystem::u8path(path).is_absolute()) {
-		throw InvalidInputException("Hudi COPY requires an absolute local table path");
+	if (path.find('\0') != string::npos ||
+	    (!IsS3Target(path) && (path.compare(0, 2, "//") == 0 || path.compare(0, 2, "\\\\") == 0 ||
+	                           !std::filesystem::u8path(path).is_absolute()))) {
+		throw InvalidInputException("Hudi COPY requires an absolute local path or an s3:// table URI");
 	}
 	auto denial = HudiNativeIoDenial(context, path);
 	if (!denial.empty()) {
@@ -67,9 +73,11 @@ void CheckTarget(ClientContext &context, const string &path) {
 
 unique_ptr<GlobalFunctionData> InitializeCopy(ClientContext &context, FunctionData &bind_data, const string &path) {
 	CheckTarget(context, path);
-	auto &fs = FileSystem::GetFileSystem(context);
-	if (!fs.DirectoryExists(path) || !fs.FileExists(fs.JoinPath(path, ".hoodie/hoodie.properties"))) {
-		throw IOException("Hudi COPY requires an existing Hudi table directory: %s", path);
+	if (!IsS3Target(path)) {
+		auto &fs = FileSystem::GetFileSystem(context);
+		if (!fs.DirectoryExists(path) || !fs.FileExists(fs.JoinPath(path, ".hoodie/hoodie.properties"))) {
+			throw IOException("Hudi COPY requires an existing Hudi table directory: %s", path);
+		}
 	}
 	return make_uniq<HudiCopyState>(bind_data.Cast<HudiCopyBindData>(), context.GetClientProperties(), path);
 }
@@ -99,7 +107,15 @@ void FinalizeCopy(ClientContext &context, FunctionData &bind_data, GlobalFunctio
 	ArrowConverter::ToArrowSchema(&schema.arrow_schema, data.types, data.names, state.properties);
 	ArrowArrayWrapper array;
 	array.arrow_array = state.appender.Finalize();
-	if (hudi_table_append(state.path.c_str(), &schema.arrow_schema, &array.arrow_array) != 0) {
+	auto secret = HudiS3WriteSecretFields(context, state.path);
+	vector<const char *> secret_keys;
+	vector<const char *> secret_values;
+	for (const auto &field : secret) {
+		secret_keys.push_back(field.first.c_str());
+		secret_values.push_back(field.second.c_str());
+	}
+	if (hudi_table_append(state.path.c_str(), secret_keys.data(), secret_values.data(), secret.size(),
+	                      &schema.arrow_schema, &array.arrow_array) != 0) {
 		ThrowHudiError("failed to append to Hudi table");
 	}
 }

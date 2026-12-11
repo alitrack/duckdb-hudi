@@ -3,7 +3,7 @@
 //! and the metadata table functions. Everything here is plain Rust over the
 //! hudi-rs kernel; `ffi` exposes it over a C ABI.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -409,6 +409,94 @@ fn remote_object_store(
     let root = store_root(&url)?;
     let options = fallback_storage_options(open_opts, std::env::vars());
     shared_object_store(&url, root, options).map(Some)
+}
+
+// hudi-rs locks individual timeline operations, but eager rollback also
+// requires exclusive access across open and append. Prevent overlapping COPY
+// writes through this library; deployments still need one writer per table.
+struct CopyWriteLease(String);
+
+static ACTIVE_COPY_WRITES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+impl CopyWriteLease {
+    fn acquire(table: String) -> Result<Self, String> {
+        let mut active = ACTIVE_COPY_WRITES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(table.clone()) {
+            return Err("another Hudi COPY is writing this table".to_string());
+        }
+        Ok(Self(table))
+    }
+}
+
+impl Drop for CopyWriteLease {
+    fn drop(&mut self) {
+        ACTIVE_COPY_WRITES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+pub fn append_table(
+    target: &str,
+    secret: &[(String, String)],
+    batch: RecordBatch,
+) -> Result<(), String> {
+    let (uri, store, identity) = if target.starts_with("s3://") {
+        let uri = Url::parse(target).map_err(|_| "invalid s3:// table URI")?;
+        let bucket = s3_bucket(&uri).ok_or("s3:// table URI requires a bucket")?;
+        if !uri.username().is_empty()
+            || uri.password().is_some()
+            || uri.query().is_some()
+            || uri.fragment().is_some()
+            || uri.port().is_some()
+        {
+            return Err("s3:// table URI must contain only a bucket and table path".to_string());
+        }
+
+        // The write client uses only the matched DuckDB secret. Never fall
+        // back to env credentials, even when a secret is missing or unsigned.
+        let mut options = HashMap::new();
+        apply_s3_secret(&mut options, bucket, secret);
+        if options.contains_key("aws_skip_signature") {
+            return Err(
+                "Hudi COPY to S3 requires a matching DuckDB S3 secret with credentials".to_string(),
+            );
+        }
+        let (store, path) = object_store::parse_url_opts(&uri, options)
+            .map_err(|_| "could not configure S3 for Hudi COPY from the DuckDB secret")?;
+        let identity = format!("s3://{bucket}/{path}");
+        let identity = identity.trim_end_matches('/');
+        // The secret was selected for the literal target. Do not let URL
+        // normalization move the write to a different object prefix.
+        if target.strip_suffix('/').unwrap_or(target) != identity {
+            return Err("Hudi COPY requires a canonical s3:// table URI".to_string());
+        }
+        (uri, Some(Arc::from(store)), identity.to_string())
+    } else {
+        let path = std::fs::canonicalize(target).map_err(|e| e.to_string())?;
+        let uri = Url::from_directory_path(path)
+            .map_err(|_| "Hudi COPY requires an absolute local table path")?;
+        if uri.host().is_some() {
+            return Err("Hudi COPY requires a local table path".to_string());
+        }
+        let identity = uri.to_string();
+        (uri, None, identity)
+    };
+    let _lease = CopyWriteLease::acquire(identity)?;
+    runtime().block_on(async {
+        let mut builder = TableBuilder::from_base_uri(uri.as_str());
+        if let Some(store) = store {
+            builder = builder.with_object_store(store);
+        }
+        let mut table = builder.build().await.map_err(|e| e.to_string())?;
+        table.append([batch]).await.map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 /// A store's identity: its root (scheme, authority and bucket) and the storage

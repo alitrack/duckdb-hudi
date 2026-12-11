@@ -22,7 +22,6 @@ use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use futures::future::{AbortHandle, Aborted};
 use futures::stream::{BoxStream, StreamExt};
 use futures::FutureExt;
-use hudi::table::builder::TableBuilder;
 use hudi::table::ReadOptions;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinHandle};
@@ -91,20 +90,40 @@ unsafe fn optional_slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     }
 }
 
-/// Append a DuckDB Arrow batch to an existing local Hudi table.
+unsafe fn read_secret_fields(
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+) -> Result<Vec<(String, String)>, String> {
+    let keys = optional_slice(keys, count);
+    let values = optional_slice(values, count);
+    if keys.len() != count || values.len() != count {
+        return Err("secret_keys or secret_values is null".into());
+    }
+    keys.iter()
+        .zip(values)
+        .map(|(&key, &value)| {
+            Ok((
+                required_str(key, "secret field name")?.to_string(),
+                required_str(value, "secret field value")?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Append a DuckDB Arrow batch to an existing local or S3 Hudi table.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_append(
     path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
     schema: *const FFI_ArrowSchema,
     array: *mut FFI_ArrowArray,
 ) -> i32 {
     guarded(|| {
         let path = required_str(path, "table path")?;
-        let uri = url::Url::from_directory_path(path)
-            .map_err(|_| "Hudi COPY requires an absolute local table path".to_string())?;
-        if uri.host().is_some() {
-            return Err("Hudi COPY requires a local table path".to_string());
-        }
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
         let schema = schema.as_ref().ok_or("missing Arrow schema")?;
         if array.is_null() {
             return Err("missing Arrow array".to_string());
@@ -113,14 +132,7 @@ pub unsafe extern "C" fn hudi_table_append(
         let data = from_ffi(FFI_ArrowArray::from_raw(array), schema).map_err(|e| e.to_string())?;
         let batch = RecordBatch::try_new(schema_ref, StructArray::from(data).columns().to_vec())
             .map_err(|e| e.to_string())?;
-        kernel::runtime().block_on(async {
-            let mut table = TableBuilder::from_base_uri(uri.as_str())
-                .build()
-                .await
-                .map_err(|e| e.to_string())?;
-            table.append([batch]).await.map_err(|e| e.to_string())?;
-            Ok(())
-        })
+        kernel::append_table(path, &secret, batch)
     })
 }
 
@@ -212,21 +224,7 @@ pub unsafe extern "C" fn hudi_table_open_with_io(
         }
         let uri = required_str(uri, "table uri")?.to_string();
         let hudi_options = optional_string(hudi_options, "hudi_option")?;
-        let keys = optional_slice(secret_keys, secret_count);
-        let values = optional_slice(secret_values, secret_count);
-        if keys.len() != secret_count || values.len() != secret_count {
-            return Err("hudi_table_open_with_io: secret_keys or secret_values is null".into());
-        }
-        let secret = keys
-            .iter()
-            .zip(values)
-            .map(|(&key, &value)| {
-                Ok((
-                    required_str(key, "secret field name")?.to_string(),
-                    required_str(value, "secret field value")?.to_string(),
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let secret = read_secret_fields(secret_keys, secret_values, secret_count)?;
         let io = io.with_secret(secret);
         let opened = kernel::open_table(&uri, hudi_options, Some(io))?;
         *through_io = i32::from(opened.engine_io);
