@@ -234,6 +234,14 @@ credentials (the `AZURE_*` and `GOOGLE_*` environment, or the instance's own
 credentials), so both need access to the table. `http(s)://` tables, local
 tables and the metadata functions below always use the kernel's I/O.
 
+The kernel allows up to two seconds per EC2 Instance Metadata Service (IMDS)
+credential lookup when S3 falls back to instance-profile credentials. On
+machines outside EC2, set `AWS_EC2_METADATA_DISABLED=true` before starting
+DuckDB to skip IMDS entirely. You can also set
+`hudi_option = 'aws_ec2_metadata_disabled=true'` for an individual read.
+Explicit S3 credentials, other AWS credential providers, and S3 request
+retries keep their usual behavior.
+
 ```sql
 SET hudi_duckdb_file_system = false;
 ```
