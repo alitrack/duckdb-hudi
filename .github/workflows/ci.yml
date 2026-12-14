@@ -7,6 +7,12 @@ on:
   pull_request:
     paths-ignore: ['**.md']
 
+env:
+  SCCACHE_GHA_ENABLED: 'true'
+  CMAKE_C_COMPILER_LAUNCHER: sccache
+  CMAKE_CXX_COMPILER_LAUNCHER: sccache
+  RUSTC_WRAPPER: sccache
+
 jobs:
   build:
     strategy:
@@ -25,6 +31,11 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.18.0
 
       - name: Install build tools
         run: |
@@ -76,7 +87,7 @@ jobs:
         run: scripts/gate.sh build/release/extension/hudi/hudi.duckdb_extension build/release/duckdb
 
       - name: Rust unit tests
-        run: cd rust && cargo test
+        run: cmake --build build/release --target test_hudi_rust_release
 
   # Windows (MSVC): build + smoke only. The job verifies that the artifact
   # builds with MSVC, loads, and reads + prunes the non-partitioned,
@@ -92,21 +103,17 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.18.0
+
       - name: Build (DuckDB + extension, release)
         shell: cmd
         run: call scripts\win-build.bat
 
       - name: Rust unit tests
-        shell: cmd
-        working-directory: rust
-        run: |
-          :: The cmake build bootstrapped protoc into third_party/protoc and
-          :: exposes it only to that build's cargo via env. The standalone
-          :: cargo test recompiles the Rust tree (incl. lance-encoding's
-          :: prost-build) and needs the same protoc, so point at it explicitly.
-          set "PROTOC=%GITHUB_WORKSPACE%\third_party\protoc\bin\protoc.exe"
-          set "PROTOC_INCLUDE=%GITHUB_WORKSPACE%\third_party\protoc\include"
-          cargo test
+        run: cmake --build build/release --target test_hudi_rust_release
 
       - name: Windows smoke test (file:// URIs, single-level + non-partitioned fixtures)
         run: pwsh -NoProfile -File scripts/win-smoke.ps1
