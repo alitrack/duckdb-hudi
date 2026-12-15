@@ -18,7 +18,8 @@ use hudi::file_group::file_slice::FileSlice;
 use hudi::file_group::reader::FileGroupReader;
 use hudi::metadata::HUDI_METADATA_DIR;
 use hudi::object_store::path::Path as ObjectPath;
-use hudi::object_store::{self, ObjectStore, ObjectStoreScheme};
+use hudi::object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+use hudi::object_store::{self, ObjectStore, ObjectStoreScheme, RetryConfig};
 use hudi::storage::util::join_url_segments;
 use hudi::storage::Storage;
 use hudi::table::builder::TableBuilder;
@@ -426,6 +427,55 @@ const MAX_SHARED_STORES: usize = 64;
 /// with those options.
 static SHARED_STORES: OnceLock<Mutex<SharedStores>> = OnceLock::new();
 
+/// Build an object store for `url` from `options`, bounding the EC2 IMDS
+/// credential lookup so an unreachable metadata endpoint (running DuckDB off
+/// EC2, with no AWS credentials) fails in a couple of seconds instead of the
+/// ~166s hang the default object_store `RetryConfig` (10 retries / 180s
+/// timeout) produces during a Hive-Metastore-style S3 listing.
+///
+/// S3/s3a stores replicate `parse_url_opts`'s `builder_opts!` S3 branch
+/// (same `with_url`/`with_config` fold), then ALWAYS install a bounded retry
+/// (2 retries / 2s) and honor `AWS_EC2_METADATA_DISABLED=true` by pointing the
+/// instance-metadata provider at a non-routable local endpoint so the lookup
+/// errors fast instead of hammering 169.254.169.254. Stores with explicit
+/// credentials/access keys are unaffected (the instance provider is never
+/// used). Every other scheme (fs/memory/gcs/azure/http) is unchanged: it
+/// delegates to `object_store::parse_url_opts`.
+pub(crate) fn hudi_object_store(
+    url: &Url,
+    options: &[(String, String)],
+) -> Result<Arc<dyn ObjectStore>, String> {
+    match ObjectStoreScheme::parse(url) {
+        Ok((ObjectStoreScheme::AmazonS3, _)) => {
+            let mut builder = options
+                .iter()
+                .fold(AmazonS3Builder::new().with_url(url.to_string()), |b, (k, v)| match k
+                    .to_ascii_lowercase()
+                    .parse::<AmazonS3ConfigKey>()
+                {
+                    Ok(key) => b.with_config(key, v.clone()),
+                    Err(_) => b,
+                });
+            // Bound every retryable request (notably the IMDS credential
+            // lookup) to 2s so an unreachable metadata endpoint fails fast.
+            builder = builder.with_retry(RetryConfig {
+                backoff: Default::default(),
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(2),
+            });
+            // Explicit opt-out: target a non-routable endpoint so the IMDS
+            // provider errors in ~1 request under the bound above.
+            if std::env::var("AWS_EC2_METADATA_DISABLED").is_ok_and(|v| v == "true") {
+                builder = builder.with_metadata_endpoint("http://127.0.0.1:0");
+            }
+            Ok(Arc::from(builder.build()?))
+        }
+        _ => object_store::parse_url_opts(url, options.iter().cloned())
+            .map(|(store, _)| Arc::<dyn ObjectStore>::from(store)),
+    }
+    .map_err(|e| format!("failed to create storage for {url}: {e}"))
+}
+
 /// The store for `url` built from `options`, from [`SHARED_STORES`]. A GCS
 /// store is built afresh each time: it reads its credentials file once, when
 /// built, and a cached one would miss a new login or a rotated key.
@@ -436,11 +486,7 @@ fn shared_object_store(
 ) -> Result<Arc<dyn ObjectStore>, String> {
     let mut sorted: Vec<(String, String)> = options.into_iter().collect();
     sorted.sort();
-    let build = |options: &[(String, String)]| {
-        object_store::parse_url_opts(url, options.iter().cloned())
-            .map(|(store, _)| Arc::<dyn ObjectStore>::from(store))
-            .map_err(|e| format!("failed to create storage for {url}: {e}"))
-    };
+    let build = |options: &[(String, String)]| hudi_object_store(url, options);
     if matches!(
         ObjectStoreScheme::parse(url),
         Ok((ObjectStoreScheme::GoogleCloudStorage, _))
@@ -477,8 +523,7 @@ fn insert_bounded(
 /// where it cannot be built here.
 fn own_object_store(table: &Table, open_opts: &[(String, String)]) -> Option<Arc<dyn ObjectStore>> {
     let options = fallback_storage_options(open_opts, std::env::vars());
-    let (store, _) = object_store::parse_url_opts(&table.base_url(), options).ok()?;
-    Some(Arc::from(store))
+    hudi_object_store(&table.base_url(), &options).ok()
 }
 
 /// The storage options hudi-rs's table builder resolves: every option that is
@@ -2877,4 +2922,79 @@ pub(crate) mod tests {
             })
         );
     }
+
+    // ---- Issue #40: bound the EC2 IMDS credential lookup -----------------
+    //
+    // The store's instance-metadata credential provider is constructed in
+    // `AmazonS3Builder::build()` but fetched lazily, on the first signed
+    // request. So building the store is fast; the IMDS lookup happens when a
+    // request goes out. With no credentials and an unreachable metadata
+    // endpoint, that lookup must fail within the bounded retry window (2s,
+    // set by `hudi_object_store`) instead of the object_store default of 10
+    // retries / 180s (~166s observed) that hangs a Hive-Metastore S3 listing.
+
+    #[test]
+    fn imds_credential_lookup_is_bounded_when_metadata_unreachable() {
+        let options = vec![(
+            "aws_metadata_endpoint".to_string(),
+            // 127.0.0.1:9 (IPv4 discard) has nothing listening, so every IMDS
+            // request gets an immediate connection-refused and the bounded
+            // retry config surfaces a fast error.
+            "http://127.0.0.1:9".to_string(),
+        )];
+        let store = hudi_object_store(
+            &Url::parse("s3://imds-bounded-bucket").unwrap(),
+            &options,
+        )
+        .expect("S3 store should build without credentials");
+
+        let t0 = std::time::Instant::now();
+        let result = runtime().block_on(tokio::time::timeout(
+            Duration::from_secs(3),
+            store.get(&ObjectPath::from("a.parquet")),
+        ));
+        let elapsed = t0.elapsed();
+        let err = result
+            .expect("IMDS credential lookup must fail within the 3s bound")
+            .expect_err("a request to an unreachable IMDS endpoint must fail");
+        eprintln!("imds-bounded: lookup failed in {elapsed:?}: {err}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "IMDS lookup took {elapsed:?}, exceeding the 3s bound"
+        );
+    }
+
+    /// With `AWS_EC2_METADATA_DISABLED=true` the helper points the metadata
+    /// provider at a non-routable local endpoint, so a request fails fast
+    /// instead of hammering 169.254.169.254 for ~166s.
+    #[test]
+    fn imds_credential_lookup_honors_disabled_env() {
+        let prev = std::env::var("AWS_EC2_METADATA_DISABLED").ok();
+        unsafe {
+            std::env::set_var("AWS_EC2_METADATA_DISABLED", "true");
+        }
+        let store =
+            hudi_object_store(&Url::parse("s3://imds-disabled-bucket").unwrap(), &[])
+                .expect("S3 store should build with metadata disabled");
+        let t0 = std::time::Instant::now();
+        let _ = runtime().block_on(tokio::time::timeout(
+            Duration::from_secs(3),
+            store.get(&ObjectPath::from("a.parquet")),
+        ));
+        let elapsed = t0.elapsed();
+        // Restore the environment before asserting, so a panic cannot leave
+        // the var clobbered for other tests in this (shared) process.
+        unsafe {
+            if let Some(prev) = prev {
+                std::env::set_var("AWS_EC2_METADATA_DISABLED", prev);
+            } else {
+                std::env::remove_var("AWS_EC2_METADATA_DISABLED");
+            }
+        }
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "disabled-IMDS lookup took {elapsed:?}, exceeding the 3s bound"
+        );
+    }
+
 }
