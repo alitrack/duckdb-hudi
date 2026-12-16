@@ -11,10 +11,12 @@ env:
   SCCACHE_GHA_ENABLED: 'true'
   CMAKE_C_COMPILER_LAUNCHER: sccache
   CMAKE_CXX_COMPILER_LAUNCHER: sccache
-  RUSTC_WRAPPER: sccache
 
 jobs:
   build:
+    # On Windows, Cargo must launch rustc directly to handle long argument lists.
+    env:
+      RUSTC_WRAPPER: sccache
     strategy:
       fail-fast: false
       matrix:
