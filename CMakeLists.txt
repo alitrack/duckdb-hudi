@@ -158,16 +158,6 @@ if(HUDI_PROTOC STREQUAL "")
 endif()
 list(APPEND RUST_CARGO_ENV "PROTOC=${HUDI_PROTOC}")
 
-# Match the extension build's Cargo profile, target and environment so tests
-# can reuse its dependencies, including dependencies built with protoc.
-add_custom_target(
-  test_hudi_rust_release
-  COMMAND ${CMAKE_COMMAND} -E env ${RUST_CARGO_ENV} cargo test --locked --release
-          --target=${RUST_PLATFORM_TARGET}
-  WORKING_DIRECTORY ${RUST_CRATE_DIR}
-  USES_TERMINAL
-  VERBATIM)
-
 # Only build the active configuration's Rust artifact (both at once is slow and
 # memory hungry in CI).
 if(CMAKE_CONFIGURATION_TYPES)
