@@ -437,8 +437,7 @@ fn shared_object_store(
     let mut sorted: Vec<(String, String)> = options.into_iter().collect();
     sorted.sort();
     let build = |options: &[(String, String)]| {
-        object_store::parse_url_opts(url, options.iter().cloned())
-            .map(|(store, _)| Arc::<dyn ObjectStore>::from(store))
+        build_object_store(url, options.iter().cloned())
             .map_err(|e| format!("failed to create storage for {url}: {e}"))
     };
     if matches!(
@@ -477,8 +476,20 @@ fn insert_bounded(
 /// where it cannot be built here.
 fn own_object_store(table: &Table, open_opts: &[(String, String)]) -> Option<Arc<dyn ObjectStore>> {
     let options = fallback_storage_options(open_opts, std::env::vars());
-    let (store, _) = object_store::parse_url_opts(&table.base_url(), options).ok()?;
-    Some(Arc::from(store))
+    build_object_store(&table.base_url(), options).ok()
+}
+
+fn build_object_store(
+    url: &Url,
+    options: impl IntoIterator<Item = (String, String)>,
+) -> object_store::Result<Arc<dyn ObjectStore>> {
+    if matches!(
+        ObjectStoreScheme::parse(url)?,
+        (ObjectStoreScheme::AmazonS3, _)
+    ) {
+        return Ok(Arc::new(crate::s3::build_s3(url, options)?));
+    }
+    object_store::parse_url_opts(url, options).map(|(store, _)| Arc::from(store))
 }
 
 /// The storage options hudi-rs's table builder resolves: every option that is
@@ -2045,6 +2056,20 @@ pub(crate) mod tests {
         assert_eq!(total_rows(&shared), total_rows(&local));
     }
 
+    #[tokio::test]
+    async fn s3_listing_with_metadata_disabled_fails_before_network() {
+        let store = build_object_store(
+            &Url::parse("s3a://bucket/table").unwrap(),
+            [
+                ("aws_ec2_metadata_disabled".into(), "true".into()),
+                ("aws_metadata_endpoint".into(), "http://127.0.0.1:9".into()),
+            ],
+        )
+        .unwrap();
+        let error = store.list_with_delimiter(None).await.err().unwrap();
+        assert!(error.to_string().contains("IMDS) is disabled"), "{error}");
+    }
+
     #[test]
     fn fallback_storage_options_resolve_like_the_table_builder() {
         let open_opts = vec![
@@ -2054,6 +2079,7 @@ pub(crate) mod tests {
         let env = vec![
             ("AWS_REGION".to_string(), "eu-west-1".to_string()),
             ("AWS_ENDPOINT".to_string(), "http://localhost".to_string()),
+            ("AWS_EC2_METADATA_DISABLED".to_string(), "true".to_string()),
             (
                 "HOODIE_ENV_fs_DOT_s3a_DOT_endpoint".to_string(),
                 "x".to_string(),
@@ -2068,6 +2094,10 @@ pub(crate) mod tests {
         assert_eq!(
             options.get("aws_endpoint").map(String::as_str),
             Some("http://localhost")
+        );
+        assert_eq!(
+            options.get("aws_ec2_metadata_disabled").map(String::as_str),
+            Some("true")
         );
         assert_eq!(
             options.get("fs.s3a.endpoint").map(String::as_str),
