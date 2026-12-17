@@ -2038,16 +2038,18 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hudi"
-version = "0.7.0-dev"
-source = "git+https://github.com/apache/hudi-rs?rev=5d46686e5479ed5f5a9866f66252a095920bf867#5d46686e5479ed5f5a9866f66252a095920bf867"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3284e876e4b40ee865f1e1cc4f00d2d8a34acddf2d290f924be3d77f244b025b"
 dependencies = [
  "hudi-core",
 ]
 
 [[package]]
 name = "hudi-core"
-version = "0.7.0-dev"
-source = "git+https://github.com/apache/hudi-rs?rev=5d46686e5479ed5f5a9866f66252a095920bf867#5d46686e5479ed5f5a9866f66252a095920bf867"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86f1689f1c441ba805d9551d181507205c2e225ce07d18d777e18df01343edc3"
 dependencies = [
  "apache-avro",
  "apache-avro-derive",
