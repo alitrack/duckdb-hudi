@@ -27,6 +27,8 @@ struct HudiScanBindData : public TableFunctionData {
 	// The raw `hudi_option` string, empty when absent.
 	string hudi_options;
 	// The `as_of` / `start` / `end` parameters and whether each was given.
+	bool attached = false;
+	optional_ptr<TableCatalogEntry> catalog_entry;
 	bool has_as_of = false;
 	bool has_start = false;
 	bool has_end = false;
@@ -98,5 +100,6 @@ void HudiPushdownComplexFilter(ClientContext &context, LogicalGet &get, Function
                                vector<unique_ptr<Expression>> &filters);
 
 TableFunction HudiReadFunction();
+unique_ptr<HudiScanBindData> BindHudiAttachedScan(ClientContext &context, const string &uri);
 
 } // namespace duckdb

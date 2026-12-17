@@ -1,6 +1,6 @@
 # duckdb-hudi
 
-Read [Apache Hudi](https://hudi.apache.org/) tables in DuckDB through the
+Read and write [Apache Hudi](https://hudi.apache.org/) tables in DuckDB through the
 [hudi-rs](https://github.com/apache/hudi-rs) kernel.
 
 The extension is a C++ DuckDB extension (`src/`) over a Rust static library
@@ -74,6 +74,125 @@ The result schema is the kernel's Arrow schema mapped by DuckDB's Arrow reader,
 so every Arrow type the kernel can emit (decimal, timestamp-with-tz,
 list/map/struct, interval, binary, …) flows through unchanged. A local path may
 be relative to the working directory.
+
+## Appending to an existing table
+
+```sql
+COPY (SELECT id, name FROM new_rows)
+TO '/absolute/path/to/hudi_table' (FORMAT HUDI);
+```
+
+The query must supply the target table's data columns, including its record
+key and any partition and ordering fields. Omit the `_hoodie_*` metadata
+columns. A nonempty statement returns the number of input rows and commits
+the append once through hudi-rs. An empty query makes no commit.
+
+The target can also be an existing S3 table. For a path-style S3-compatible
+endpoint such as Silo, use a DuckDB S3 secret scoped to the table prefix.
+
+```sql
+LOAD httpfs;
+CREATE TEMPORARY SECRET hudi_writer (
+    TYPE s3, PROVIDER config, KEY_ID '<writer-key>', SECRET '<writer-secret>',
+    REGION 'us-east-1', ENDPOINT 'silo.example.net:9000', URL_STYLE 'path',
+    USE_SSL true, SCOPE 's3://warehouse/events/'
+);
+COPY (SELECT id, name FROM new_rows)
+TO 's3://warehouse/events' (FORMAT HUDI);
+```
+
+The kernel writes the data and timeline objects directly using the matching
+secret. COPY requires explicit signing credentials in that secret and
+honors DuckDB's external-access and filesystem settings. The writer needs
+object read, list, put and delete permissions for the table.
+
+Use autocommit and one writer per table across clients. Concurrent COPYs of
+the same target in one DuckDB process are rejected. Each statement accepts
+up to 100,000 rows and 64 MiB of Arrow data. COPY always appends.
+
+## SQL mutations and maintenance
+
+Attach an existing unpartitioned Hudi v8/v9 table with a single record key
+and populated metadata fields. The attachment exposes one table,
+`main.records`. The same local or S3 path can still be read with
+`hudi_scan`, including time travel.
+
+```sql
+ATTACH 's3://warehouse/events' AS events (TYPE hudi);
+INSERT INTO events.main.records VALUES (101, 'new');
+UPDATE events.main.records SET label = 'processed' WHERE id = 101;
+DELETE FROM events.main.records WHERE id = 101;
+```
+
+These statements use autocommit and the same single-writer rule and input
+limits as COPY. INSERT appends, and UPDATE and DELETE check the scan's
+snapshot before committing. UPDATE accepts SQL expressions but leaves
+record keys and ordering fields fixed. RETURNING and ON CONFLICT are
+unsupported. TRUNCATE deletes all current rows within the write limit and
+preserves earlier snapshots.
+
+MERGE INTO supports one unconditional matched UPDATE and one unconditional
+unmatched INSERT in a single upsert commit. The target must have a completed
+snapshot. The extension checks that the selected action agrees with Hudi's
+record-key index and rejects repeated source keys.
+
+For a merge-on-read table, use `CALL hudi_compact('/path/to/table')` or pass
+the S3 table URI. The function returns the number of compacted file groups.
+When there are no log files to compact, it returns zero without a new commit.
+
+### Creating and dropping tables
+
+Attach an unused local path or S3 prefix with `RECORD_KEY` and create
+`main.records`. The default layout is copy-on-write. Set `MERGE_ON_READ true`
+on ATTACH to create a merge-on-read table. An S3 target requires the same
+scoped DuckDB S3 secret as COPY and a nonempty table prefix below the bucket.
+
+```sql
+ATTACH '/absolute/path/to/new_table' AS new_table (TYPE hudi, RECORD_KEY 'id');
+CREATE TABLE new_table.main.records (id BIGINT, label VARCHAR);
+```
+
+CREATE TABLE AS SELECT is also supported. Local creation publishes the
+table with a directory rename. S3 creation writes Hudi data and timeline
+objects directly to the bucket and publishes the root `hoodie.properties`
+with a conditional PUT after initialization and any initial data commit
+succeed. The kernel builds an empty metadata template in a private temporary
+directory. CTAS rows are never staged on disk. The initial schema supports BOOLEAN,
+INTEGER, BIGINT, FLOAT, DOUBLE, VARCHAR and BLOB. The record key must be
+INTEGER, BIGINT or VARCHAR. Constraints, generated columns and OR REPLACE
+are unsupported.
+
+DROP TABLE removes a table created by DuckDB. For S3, it removes the table
+properties before deleting the remaining objects under the table prefix.
+Use DETACH to remove a binding while retaining its data. Keep one writer
+per table and stop readers before dropping it.
+
+S3 lifecycle operations reserve the prefix with `.hoodie/.duckdb-ddl`.
+A failed CTAS cleans up its unpublished objects when S3 is reachable. If
+DROP reports that cleanup can be retried, retry from the same attachment.
+After an interrupted operation or an ambiguous publication error, verify the
+prefix and resolve the reservation before writing to it again. The table
+path cannot be reused while the reservation exists.
+
+Transactional schema evolution through ALTER TABLE remains unsupported.
+
+Run the integration check with the matching DuckDB CLI and a local unsigned build.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release --example seed_copy_test
+python3 test/hudi_copy.py /path/to/duckdb /path/to/hudi.duckdb_extension \
+  rust/target/release/examples/seed_copy_test
+```
+
+To run the same check against an HTTP S3-compatible test endpoint, also pass
+the matching httpfs extension path and a fresh prefix in an existing bucket
+as fourth and fifth arguments. Set `HUDI_TEST_S3_ENDPOINT` to the test
+`host:port`, `HUDI_TEST_S3_ACCESS_KEY` and `HUDI_TEST_S3_SECRET_KEY` to the test
+writer credentials, and `HUDI_TEST_S3_READ_ACCESS_KEY` and
+`HUDI_TEST_S3_READ_SECRET_KEY` to the read-only credentials. The check creates
+two fixture tables at that prefix for inspection. It also creates and
+drops separate DuckDB-owned targets for CREATE and CTAS, including a failed
+CTAS retry on each table layout.
 
 ## Filter pushdown
 

@@ -18,6 +18,9 @@ bool HudiShouldReadThroughDuckDB(ClientContext &context, const string &uri, cons
 // means the native fallback may proceed.
 string HudiNativeIoDenial(ClientContext &context, const string &uri);
 
+// Resolve the matching DuckDB S3 secret without falling back to settings.
+vector<pair<string, string>> HudiS3WriteSecretFields(ClientContext &context, const string &uri);
+
 // Opens the table at `uri`, reading its files through DuckDB's caching file
 // system on `context`'s connection. Listing stays with hudi-rs, which lists an
 // s3 or s3a table with the credentials, region and endpoint of the DuckDB
