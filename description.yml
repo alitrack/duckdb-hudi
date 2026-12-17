@@ -1,0 +1,29 @@
+extension:
+  name: hudi
+  description: "Apache Hudi reader and writer for DuckDB — COW and MOR tables, snapshot/incremental reads, and SQL writes"
+  version: 0.5.0
+  language: C++
+  build: cmake
+  requires_toolchains: "rust"
+  license: MIT
+  maintainers:
+    - alitrack
+  excluded_platforms: "linux_amd64_musl;wasm_eh;wasm_mvp;wasm_threads;windows_amd64_mingw;windows_amd64_rtools"
+
+repo:
+  github: alitrack/duckdb-hudi
+  ref: refs/heads/master  # point at the next 2.0 tag (v0.5.0) when cut
+
+docs:
+  hello_world: |
+    LOAD hudi;
+
+    -- Snapshot read
+    SELECT * FROM read_hudi('s3://bucket/hudi_table/');
+
+    -- Time travel
+    SELECT * FROM read_hudi('s3://bucket/orders', as_of => '20251231120000000');
+
+    -- Write: INSERT / UPDATE / DELETE / MERGE on an attached Hudi table
+    ATTACH 's3://warehouse/events' AS h (TYPE hudi);
+    INSERT INTO h.main.events VALUES (1, 'alice');
