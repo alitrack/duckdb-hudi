@@ -29,6 +29,7 @@ where ninja >nul 2>nul || pip install ninja
 ninja --version
 
 bash scripts/inflate_fixtures.sh
+if errorlevel 1 exit /b 1
 
 if not exist build\release mkdir build\release
 rem DuckDB's own C++ unit tests are skipped, as extension-ci-tools does: its C++
