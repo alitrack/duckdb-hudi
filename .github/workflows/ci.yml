@@ -91,6 +91,14 @@ jobs:
       - name: Rust unit tests
         run: cmake --build build/release --target test_hudi_rust_release
 
+      - name: Local Hudi writes and table lifecycle (CoW and MoR)
+        run: |
+          target=$(rustc -vV | awk '/^host:/ {print $2}')
+          cargo build --manifest-path rust/Cargo.toml --locked --release --target "$target" \
+            --target-dir build/release/cargo --example seed_copy_test
+          python test/hudi_copy.py build/release/duckdb build/release/extension/hudi/hudi.duckdb_extension \
+            "build/release/cargo/$target/release/examples/seed_copy_test"
+
   # Windows (MSVC): build + smoke only. The job verifies that the artifact
   # builds with MSVC, loads, and reads + prunes the non-partitioned,
   # single-level and two-level hive fixtures. The full sqllogictest suite and

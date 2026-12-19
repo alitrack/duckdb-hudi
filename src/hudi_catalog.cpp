@@ -7,6 +7,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/execution/operator/filter/physical_filter.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -16,6 +17,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
@@ -378,41 +380,88 @@ public:
 	PhysicalOperator &PlanMergeInto(ClientContext &context, PhysicalPlanGenerator &planner, LogicalMergeInto &op,
 	                                PhysicalOperator &source) override {
 		CheckHudiWriteTarget(context, path);
-		auto matched = op.actions.find(MergeActionCondition::WHEN_MATCHED);
-		auto unmatched = op.actions.find(MergeActionCondition::WHEN_NOT_MATCHED_BY_TARGET);
-		if (op.return_chunk || op.actions.size() != 2 || matched == op.actions.end() || unmatched == op.actions.end() ||
-		    matched->second.size() != 1 || unmatched->second.size() != 1) {
-			throw NotImplementedException("Hudi MERGE requires one unconditional matched UPDATE and unmatched INSERT");
+		const BoundMergeIntoAction *matched = nullptr;
+		const BoundMergeIntoAction *insert = nullptr;
+		for (const auto &entry : op.actions) {
+			if (entry.second.size() != 1) {
+				throw NotImplementedException("Hudi MERGE supports one clause per match type");
+			}
+			auto &action = *entry.second.front();
+			if (entry.first == MergeActionCondition::WHEN_MATCHED &&
+			    (action.action_type == MergeActionType::MERGE_UPDATE ||
+			     action.action_type == MergeActionType::MERGE_DELETE)) {
+				matched = &action;
+			} else if (entry.first == MergeActionCondition::WHEN_NOT_MATCHED_BY_TARGET &&
+			           action.action_type == MergeActionType::MERGE_INSERT) {
+				insert = &action;
+			} else {
+				throw NotImplementedException("Hudi MERGE supports matched UPDATE or DELETE and unmatched INSERT");
+			}
 		}
-		auto &update = *matched->second[0];
-		auto &insert = *unmatched->second[0];
-		if (update.condition || insert.condition || update.action_type != MergeActionType::MERGE_UPDATE ||
-		    insert.action_type != MergeActionType::MERGE_INSERT) {
-			throw NotImplementedException("Hudi MERGE requires one unconditional matched UPDATE and unmatched INSERT");
+		const bool deleting = matched && matched->action_type == MergeActionType::MERGE_DELETE;
+		if (op.return_chunk || (deleting && insert) || (!matched && !insert)) {
+			throw NotImplementedException("Hudi MERGE does not support RETURNING or mixing DELETE with INSERT");
 		}
-		auto &columns = op.table.GetColumns();
-		auto updates = MakeUpdateProjection(columns, update.columns, update.expressions, op.bound_defaults);
+
+		auto row_id = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, op.row_id_start);
+		auto is_unmatched = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+		is_unmatched->GetChildrenMutable().push_back(row_id->Copy());
+		// An insert-only join still produces matched rows. Filter missing branches and
+		// false/NULL conditions before evaluating assignments or validating write keys.
+		PhysicalOperator *selected = &source;
+		if (!matched || !insert || matched->condition || insert->condition) {
+			auto predicate = [](const BoundMergeIntoAction *action) -> unique_ptr<Expression> {
+				if (action && action->condition) {
+					return action->condition->Copy();
+				}
+				return make_uniq<BoundConstantExpression>(Value::BOOLEAN(action != nullptr));
+			};
+			vector<unique_ptr<Expression>> filters;
+			filters.push_back(
+			    make_uniq<BoundCaseExpression>(is_unmatched->Copy(), predicate(insert), predicate(matched)));
+			auto &filter =
+			    planner.Make<PhysicalFilter>(source.GetTypes(), std::move(filters), source.estimated_cardinality);
+			filter.children.push_back(source);
+			selected = &filter;
+		}
+
 		vector<unique_ptr<Expression>> projection;
-		for (const auto &column : columns.Physical()) {
-			auto index = column.Physical().index;
-			auto source_index = insert.column_index_map.empty() ? index : insert.column_index_map[column.Physical()];
-			auto insert_value = source_index == DConstants::INVALID_INDEX ? op.bound_defaults[index]->Copy()
-			                                                              : insert.expressions.at(source_index)->Copy();
-			auto is_unmatched =
-			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
-			is_unmatched->GetChildrenMutable().push_back(
-			    make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, op.row_id_start));
-			projection.push_back(make_uniq<BoundCaseExpression>(std::move(is_unmatched), std::move(insert_value),
-			                                                    std::move(updates[index])));
+		if (deleting) {
+			projection.push_back(std::move(row_id));
+			auto &keys = planner.Make<PhysicalProjection>(vector<LogicalType> {LogicalType::VARCHAR},
+			                                              std::move(projection), source.estimated_cardinality);
+			keys.children.push_back(*selected);
+			return PlanHudiWrite(planner, keys, path, {"record_key"}, HUDI_DELETE, Snapshot(context));
 		}
-		projection.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, op.row_id_start));
+
+		auto &columns = op.table.GetColumns();
+		if (matched) {
+			projection = MakeUpdateProjection(columns, matched->columns, matched->expressions, op.bound_defaults);
+		} else {
+			projection.resize(columns.PhysicalColumnCount());
+		}
+		if (insert) {
+			for (const auto &column : columns.Physical()) {
+				auto index = column.Physical().index;
+				auto source_index =
+				    insert->column_index_map.empty() ? index : insert->column_index_map[column.Physical()];
+				auto value = source_index == DConstants::INVALID_INDEX ? op.bound_defaults[index]->Copy()
+				                                                       : insert->expressions.at(source_index)->Copy();
+				if (matched) {
+					value = make_uniq<BoundCaseExpression>(is_unmatched->Copy(), std::move(value),
+					                                       std::move(projection[index]));
+				}
+				projection[index] = std::move(value);
+			}
+		}
+		projection.push_back(std::move(row_id));
 		auto types = columns.GetColumnTypes();
 		types.push_back(LogicalType::VARCHAR);
 		auto names = columns.GetColumnNames();
 		names.emplace_back("_duckdb_hudi_matched_key");
 		auto &input =
 		    planner.Make<PhysicalProjection>(std::move(types), std::move(projection), source.estimated_cardinality);
-		input.children.push_back(source);
+		input.children.push_back(*selected);
 		return PlanHudiWrite(planner, input, path, std::move(names), HUDI_MERGE, Snapshot(context));
 	}
 
@@ -420,7 +469,7 @@ private:
 	string Snapshot(ClientContext &context) {
 		auto &snapshot = Transaction::Get(context, *this).Cast<HudiAttachedTransaction>().snapshot;
 		if (snapshot.empty()) {
-			throw TransactionException("Hudi UPDATE or DELETE requires a known table snapshot");
+			throw TransactionException("Hudi UPDATE, DELETE or MERGE requires a known table snapshot");
 		}
 		return snapshot;
 	}

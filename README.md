@@ -131,10 +131,23 @@ record keys and ordering fields fixed. RETURNING and ON CONFLICT are
 unsupported. TRUNCATE deletes all current rows within the write limit and
 preserves earlier snapshots.
 
-MERGE INTO supports one unconditional matched UPDATE and one unconditional
-unmatched INSERT in a single upsert commit. The target must have a completed
-snapshot. The extension checks that the selected action agrees with Hudi's
-record-key index and rejects repeated source keys.
+`MERGE INTO` accepts a matched UPDATE, an unmatched INSERT, or both in one
+upsert commit. A matched DELETE can run on its own. Each clause can have an
+`AND` condition. A false or NULL condition skips the row. A statement that
+selects no rows creates no commit.
+
+```sql
+MERGE INTO events.main.records AS t
+USING incoming AS s ON t.id = s.id
+WHEN MATCHED AND t.label IS DISTINCT FROM s.label THEN UPDATE SET label = s.label
+WHEN NOT MATCHED THEN INSERT (id, label) VALUES (s.id, s.label);
+```
+
+The target must have a completed snapshot. UPDATE and INSERT check the
+selected actions against Hudi's record-key index. DELETE uses the matched
+row's stored key. Keys must be distinct among rows selected for writing.
+Multiple clauses for the same match type, `WHEN NOT MATCHED BY SOURCE`,
+mixing DELETE with other actions, and `RETURNING` remain unsupported.
 
 For a merge-on-read table, use `CALL hudi_compact('/path/to/table')` or pass
 the S3 table URI. The function returns the number of compacted file groups.
