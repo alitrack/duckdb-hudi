@@ -1581,6 +1581,7 @@ dependencies = [
  "hudi",
  "liblzma-sys",
  "parquet",
+ "serde_json",
  "tempfile",
  "tokio",
  "url",

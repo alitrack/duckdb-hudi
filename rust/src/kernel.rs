@@ -181,6 +181,8 @@ pub struct OpenedTable {
     // The kernel's file-system view keeps the file groups each plan listed and
     // pruned, so plans of one table must not interleave.
     plan_lock: Mutex<()>,
+    // Only admitted scans can construct a reader with unrestricted storage.
+    data_builder: Option<TableBuilder>,
 }
 
 /// Open the table at `uri` with the `hudi_option` pairs (cloud credentials, read
@@ -194,14 +196,34 @@ pub fn open_table(
     hudi_options: Option<String>,
     io: Option<FileIo>,
 ) -> Result<OpenedTable, String> {
+    // The private prefix also separates metadata-only handles in the C++ cache.
+    let (budgeted, hudi_options) = match hudi_options
+        .as_deref()
+        .and_then(|s| s.strip_prefix("hoodie.duckdb.metadata.only=true;"))
+    {
+        Some(rest) => (true, (!rest.is_empty()).then(|| rest.to_owned())),
+        None => (false, hudi_options),
+    };
     let args = HudiQueryArgs {
         hudi_options,
         ..Default::default()
     };
     let open_opts = parse_hudi_option(&args)?;
+    let metadata = if budgeted {
+        Some(store_path(&table_url(uri)?, ".hoodie")?)
+    } else {
+        None
+    };
     let open = |store: Option<Arc<dyn ObjectStore>>| {
         let mut builder = TableBuilder::from_base_uri(uri).with_options(open_opts.clone());
         if let Some(store) = store {
+            let store: Arc<dyn ObjectStore> = match &metadata {
+                Some(path) => Arc::new(crate::budget::MetadataOnly {
+                    inner: store,
+                    metadata: path.clone(),
+                }),
+                None => store,
+            };
             builder = builder.with_object_store(store);
         }
         runtime().block_on(builder.build())
@@ -212,15 +234,24 @@ pub fn open_table(
     let engine_io = engine_store.is_some();
     // A URI or options no store can be built from are left to hudi-rs, which
     // reports the same error.
-    let own_store = || remote_object_store(uri, &open_opts).ok().flatten();
-    let store = engine_store
-        .clone()
-        .map(|store| store as Arc<dyn ObjectStore>)
-        .or_else(own_store);
+    let own_store = || -> Result<Option<Arc<dyn ObjectStore>>, String> {
+        if !budgeted {
+            return Ok(remote_object_store(uri, &open_opts).ok().flatten());
+        }
+        let url = table_url(uri)?;
+        let options = fallback_storage_options(&open_opts, std::env::vars());
+        build_object_store(&url, options)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    };
+    let store = match &engine_store {
+        Some(store) => Some(store.clone() as Arc<dyn ObjectStore>),
+        None => own_store()?,
+    };
     let failed = |e| format!("failed to open Hudi table at {uri}: {e}");
     let (table, engine_store, store) = match open(store.clone()) {
         Err(e) if engine_io && is_engine_access_denied(&e) => {
-            let own = own_store();
+            let own = own_store()?;
             match open(own.clone()) {
                 Ok(table) => (table, None, own),
                 Err(fallback) => {
@@ -236,7 +267,17 @@ pub fn open_table(
     let footer_store = store
         .clone()
         .or_else(|| own_object_store(&table, &open_opts));
+    let data_builder = if budgeted {
+        Some(
+            TableBuilder::from_base_uri(uri)
+                .with_options(open_opts)
+                .with_object_store(store.clone().ok_or("missing budgeted scan storage")?),
+        )
+    } else {
+        None
+    };
     Ok(OpenedTable {
+        data_builder,
         table,
         hudi_options: args.hudi_options,
         engine_io: engine_store.is_some(),
@@ -1101,7 +1142,8 @@ pub fn hudi_read_batches(uri: &str, args: &HudiQueryArgs) -> Result<Vec<RecordBa
 /// and file pruning, and a reader that carries its timestamps. No rows are read
 /// until a slice is streamed.
 pub struct ScanPlan {
-    pub reader: FileGroupReader,
+    reader: tokio::sync::OnceCell<FileGroupReader>,
+    deferred: Option<Box<(TableBuilder, Vec<Instant>, ReadOptions)>>,
     pub slices: Vec<FileSlice>,
     /// The filters the slices were pruned with; every slice stream masks its
     /// rows with them too.
@@ -1431,16 +1473,28 @@ pub fn plan_scan(
         }
         // The reader resolves the snapshot or incremental bounds from `options`
         // and applies the commit-time filter of an incremental read per batch.
-        let reader = table
-            .create_file_group_reader_with_options(
-                Some(&options),
-                std::iter::empty::<(&str, &str)>(),
-            )
-            .await
-            .map_err(|e| format!("failed to create Hudi reader: {e}"))?;
-        let single_base_file = single_base_file(opened, &slices);
+        let reader = tokio::sync::OnceCell::new();
+        let deferred = if let Some(builder) = &opened.data_builder {
+            Some(Box::new((
+                builder.clone(),
+                table.timeline.completed_commits.clone(),
+                options,
+            )))
+        } else {
+            let value = make_reader(table, &options).await?;
+            reader
+                .set(value)
+                .map_err(|_| "reader already initialized")?;
+            None
+        };
+        let single_base_file = if deferred.is_none() {
+            single_base_file(opened, &slices)
+        } else {
+            None
+        };
         Ok(ScanPlan {
             reader,
+            deferred,
             slices,
             filters,
             single_base_file,
@@ -1467,6 +1521,13 @@ pub fn slice_read_options(
     Ok(options)
 }
 
+async fn make_reader(table: &Table, options: &ReadOptions) -> Result<FileGroupReader, String> {
+    table
+        .create_file_group_reader_with_options(Some(options), std::iter::empty::<(&str, &str)>())
+        .await
+        .map_err(|e| format!("failed to create Hudi reader: {e}"))
+}
+
 /// Open the stream of one slice's merged rows.
 pub async fn open_slice_stream(
     plan: &ScanPlan,
@@ -1474,6 +1535,17 @@ pub async fn open_slice_stream(
     options: &ReadOptions,
 ) -> Result<BoxStream<'static, hudi::error::Result<RecordBatch>>, String> {
     plan.reader
+        .get_or_try_init(|| async {
+            let (builder, commits, options) = plan.deferred.as_deref().ok_or("missing reader")?;
+            let table = builder.clone().build().await.map_err(|e| e.to_string())?;
+            if &table.timeline.completed_commits != commits {
+                return Err(
+                    "Hudi snapshot changed after budget check; retry the statement".to_owned(),
+                );
+            }
+            make_reader(&table, options).await
+        })
+        .await?
         .read_file_slice_stream(slice, options)
         .await
         .map_err(|e| format!("Hudi read failed: {e}"))

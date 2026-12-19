@@ -22,7 +22,19 @@ struct HudiFilterSpec {
 	}
 };
 
+struct HudiBudget {
+	int64_t files = -1;
+	int64_t records = -1;
+	int64_t bytes = -1;
+
+	bool Set(const string &name, const Value &value);
+	bool Active() const {
+		return files >= 0 || records >= 0 || bytes >= 0;
+	}
+};
+
 struct HudiScanBindData : public TableFunctionData {
+	HudiBudget budget;
 	string uri;
 	// The raw `hudi_option` string, empty when absent.
 	string hudi_options;
@@ -100,6 +112,6 @@ void HudiPushdownComplexFilter(ClientContext &context, LogicalGet &get, Function
                                vector<unique_ptr<Expression>> &filters);
 
 TableFunction HudiReadFunction();
-unique_ptr<HudiScanBindData> BindHudiAttachedScan(ClientContext &context, const string &uri);
+unique_ptr<HudiScanBindData> BindHudiAttachedScan(ClientContext &context, const string &uri, HudiBudget budget);
 
 } // namespace duckdb

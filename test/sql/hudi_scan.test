@@ -12,8 +12,8 @@ query II
 SELECT function_name, parameters FROM duckdb_functions()
 WHERE function_name IN ('hudi_scan', 'read_hudi') ORDER BY function_name;
 ----
-hudi_scan	[col0, as_of, start, end, hudi_option]
-read_hudi	[col0, as_of, start, end, hudi_option]
+hudi_scan	[col0, as_of, start, end, hudi_option, max_files, max_records, max_bytes]
+read_hudi	[col0, as_of, start, end, hudi_option, max_files, max_records, max_bytes]
 
 # Snapshot, time travel and incremental reads.
 query II

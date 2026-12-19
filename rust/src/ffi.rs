@@ -857,6 +857,22 @@ pub unsafe extern "C" fn hudi_plan_info(plan: *const HudiPlan, out: *mut HudiPla
     })
 }
 
+/// Check the final pruned plan, including on a plan cache hit.
+#[no_mangle]
+pub unsafe extern "C" fn hudi_plan_check_budget(
+    table: *const HudiTable,
+    plan: *const HudiPlan,
+    files: i64,
+    records: i64,
+    bytes: i64,
+) -> i32 {
+    guarded(|| {
+        let table = table.as_ref().ok_or("missing budget table")?;
+        let plan = plan.as_ref().ok_or("missing budget plan")?;
+        crate::budget::check(&table.opened.table, &plan.plan.slices, files, records, bytes)
+    })
+}
+
 /// A column's values across every row a plan can return.
 #[repr(C)]
 pub struct HudiColumnRange {

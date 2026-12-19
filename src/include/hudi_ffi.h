@@ -165,6 +165,8 @@ int hudi_pending_plan_take(HudiPendingPlan *pending, HudiPlan **out);
 // Frees a handle that is not going to be taken.
 void hudi_pending_plan_free(HudiPendingPlan *pending);
 int hudi_plan_info(const HudiPlan *plan, HudiPlanInfo *out);
+// -1 means unlimited. Check before opening any slice.
+int hudi_plan_check_budget(const HudiTable *table, const HudiPlan *plan, int64_t files, int64_t records, int64_t bytes);
 
 // A column's values across every row a plan can return.
 typedef struct HudiColumnRange {

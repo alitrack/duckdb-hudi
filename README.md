@@ -75,6 +75,37 @@ so every Arrow type the kernel can emit (decimal, timestamp-with-tz,
 list/map/struct, interval, binary, …) flows through unchanged. A local path may
 be relative to the working directory.
 
+## Scan budgets
+
+`hudi_scan` and `read_hudi` accept three optional limits. Supply non-negative
+integers up to the signed BIGINT maximum. Zero is a real limit. Each scan
+checks its own selected slices, including on plan cache hits.
+
+```sql
+SELECT * FROM hudi_scan('/path/to/table', max_files => 32,
+                        max_records => 1000000, max_bytes => 536870912);
+ATTACH '/path/to/table' AS bounded (TYPE hudi, MAX_FILES 32, MAX_BYTES 536870912);
+```
+
+| Option | What counts after timeline resolution and metadata pruning |
+| --- | --- |
+| `max_files` | All base and log files in the selected slices |
+| `max_bytes` | Their combined on-disk sizes as recorded in Hudi metadata |
+| `max_records` | Sum of `numWrites` for the selected base files in their producing commits. Excludes log records and can differ from the merged result count. |
+
+A scan over budget fails before opening data files, even with `LIMIT 1`.
+For example, `max_files exceeded: planned 4, limit 3`. Metadata access,
+including the Hudi metadata table, still occurs. Missing sizes or unavailable
+write statistics (including archived commits) fail the corresponding check.
+These limits depend on accurate table metadata. They do not cap actual I/O,
+memory, or the total cost of multiple scans in a statement.
+
+Budgeted scans use a separate cache entry and skip footer sampling and
+footer-based pruning. This can retain more files. A fresh reader checks the
+completed timeline again before reading the admitted slices. Tables that
+need data file access to resolve the schema may fail during binding.
+Omit all three options to keep the usual planning behavior.
+
 ## Appending to an existing table
 
 ```sql

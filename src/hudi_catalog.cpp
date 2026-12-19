@@ -75,9 +75,9 @@ private:
 class HudiAttachedTable : public TableCatalogEntry {
 public:
 	HudiAttachedTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, string path_p, string key_p,
-	                  vector<string> ordering_p)
+	                  vector<string> ordering_p, HudiBudget budget_p)
 	    : TableCatalogEntry(catalog, schema, info), path(std::move(path_p)), key(std::move(key_p)),
-	      ordering(std::move(ordering_p)), columns(std::move(info.columns)) {
+	      ordering(std::move(ordering_p)), columns(std::move(info.columns)), budget(budget_p) {
 	}
 
 	const ColumnList &GetColumns() const override {
@@ -97,7 +97,7 @@ public:
 	}
 
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
-		auto bind = BindHudiAttachedScan(context, path);
+		auto bind = BindHudiAttachedScan(context, path, budget);
 		if (bind->raw_names != columns.GetColumnNames() || bind->types != columns.GetColumnTypes()) {
 			throw BinderException("Hudi table schema changed; detach and reattach the table");
 		}
@@ -134,6 +134,7 @@ public:
 
 private:
 	ColumnList columns;
+	const HudiBudget budget;
 };
 
 [[noreturn]] void RejectDDL() {
@@ -142,8 +143,8 @@ private:
 
 class HudiAttachedSchema : public SchemaCatalogEntry {
 public:
-	HudiAttachedSchema(Catalog &catalog, CreateSchemaInfo &info, string path_p, HudiCreateOptions create_p)
-	    : SchemaCatalogEntry(catalog, info), path(std::move(path_p)), create(std::move(create_p)) {
+	HudiAttachedSchema(Catalog &catalog, CreateSchemaInfo &info, string path_p, HudiCreateOptions create_p, HudiBudget budget_p)
+	    : SchemaCatalogEntry(catalog, info), path(std::move(path_p)), create(std::move(create_p)), budget(budget_p) {
 	}
 
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup) override {
@@ -236,7 +237,7 @@ public:
 	}
 
 	void LoadTable(ClientContext &context) {
-		auto scan = BindHudiAttachedScan(context, path);
+		auto scan = BindHudiAttachedScan(context, path, budget);
 		char *raw_key = nullptr;
 		char *raw_ordering = nullptr;
 		if (hudi_table_write_layout(scan->table->handle->ptr, &raw_key, &raw_ordering) != 0) {
@@ -250,12 +251,13 @@ public:
 		}
 		info.columns.Finalize();
 		table =
-		    make_uniq<HudiAttachedTable>(catalog, *this, info, path, key.get(), StringUtil::Split(ordering.get(), ','));
+		    make_uniq<HudiAttachedTable>(catalog, *this, info, path, key.get(), StringUtil::Split(ordering.get(), ','), budget);
 		version++;
 	}
 
 	const string path;
 	const HudiCreateOptions create;
+	const HudiBudget budget;
 	atomic<idx_t> version {0};
 
 private:
@@ -284,11 +286,11 @@ vector<unique_ptr<Expression>> MakeUpdateProjection(const ColumnList &columns, c
 
 class HudiCatalog : public Catalog {
 public:
-	HudiCatalog(AttachedDatabase &db, ClientContext &context, string path_p, HudiCreateOptions create)
+	HudiCatalog(AttachedDatabase &db, ClientContext &context, string path_p, HudiCreateOptions create, HudiBudget budget)
 	    : Catalog(db), path(std::move(path_p)) {
 		CreateSchemaInfo schema_info;
 		schema_info.GetQualifiedNameMutable() = QualifiedName(GetName(), Identifier(DEFAULT_SCHEMA), Identifier());
-		schema = make_uniq<HudiAttachedSchema>(*this, schema_info, path, create);
+		schema = make_uniq<HudiAttachedSchema>(*this, schema_info, path, create, budget);
 		if (create.key.empty()) {
 			schema->LoadTable(context);
 		}
@@ -484,7 +486,13 @@ public:
 		attach = [](optional_ptr<StorageExtensionInfo>, ClientContext &context, AttachedDatabase &db, const string &,
 		            AttachInfo &info, AttachOptions &options) -> unique_ptr<Catalog> {
 			HudiCreateOptions create;
+			HudiBudget budget;
+			bool creation_option = false;
 			for (const auto &option : options.options) {
+				if (budget.Set(option.first, option.second)) {
+					continue;
+				}
+				creation_option = true;
 				if (option.first == "record_key") {
 					create.key = option.second.GetValue<string>();
 				} else if (option.first == "merge_on_read") {
@@ -498,10 +506,10 @@ public:
 			}
 			if (!create.key.empty()) {
 				CheckHudiWriteTarget(context, info.path);
-			} else if (!options.options.empty()) {
+			} else if (creation_option) {
 				throw InvalidInputException("Hudi creation requires a nonempty RECORD_KEY");
 			}
-			return make_uniq<HudiCatalog>(db, context, info.path, create);
+			return make_uniq<HudiCatalog>(db, context, info.path, create, budget);
 		};
 		create_transaction_manager = [](optional_ptr<StorageExtensionInfo>, AttachedDatabase &db,
 		                                Catalog &) -> unique_ptr<TransactionManager> {
