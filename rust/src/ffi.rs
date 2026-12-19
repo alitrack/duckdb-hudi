@@ -386,8 +386,8 @@ pub unsafe extern "C" fn hudi_table_schema(
     })
 }
 
-/// The snapshot id (latest completed commit timestamp) of the timeline the
-/// handle was opened at; free the result with `hudi_string_free`.
+/// The snapshot token from [`kernel::table_snapshot_id`]. Free the result
+/// with `hudi_string_free`.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_snapshot_id(
     table: *const HudiTable,

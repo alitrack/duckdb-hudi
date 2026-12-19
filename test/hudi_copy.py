@@ -307,6 +307,20 @@ def main():
         else:
             assert not Path(missing).exists()
 
+            for kind, mor in [("cow", "false"), ("mor", "true")]:
+                path = literal(Path(directory) / f"first_merge_{kind}")
+                attach = f"ATTACH {path} AS fresh (TYPE hudi, RECORD_KEY 'id', MERGE_ON_READ {mor});"
+                merge = (
+                    "MERGE INTO fresh.main.records AS t USING (VALUES (1, 'first')) AS s(id, label) "
+                    "ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.label);"
+                )
+                commits = f"SELECT count(*) FROM hudi_commits({path});"
+                expect(
+                    f"{attach} CREATE TABLE fresh.main.records (id BIGINT, label VARCHAR); "
+                    f"{merge} {commits} {merge} {commits} SELECT id, label FROM fresh.main.records;",
+                    "1", "1", "1,first",
+                )
+
             create_path = Path(directory) / "create"
             create = f"ATTACH {literal(create_path)} AS new_table (TYPE hudi, RECORD_KEY 'id');"
             expect(

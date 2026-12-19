@@ -1564,15 +1564,15 @@ fn file_slice_line(uri: &str, fs: &FileSlice) -> String {
     format!("{uri}/{base}\t{kind}\t{size}\t{logs} log")
 }
 
-/// The snapshot id of the timeline a handle was opened at: the latest
-/// completed commit timestamp, `unknown` when none completed yet. Serialization
-/// round-trips carry it so a deserialize into a fresh instance can tell a
-/// newer snapshot from the one the statement was planned against.
+/// A timeline with no completed commits is a known snapshot. Its nonempty,
+/// non-timestamp token lets write_table recheck it under the write lease and
+/// reject a plan if another writer committed first. Unknown stays unwritable.
 pub fn table_snapshot_id(table: &Table) -> String {
-    table
-        .get_timeline()
-        .get_latest_commit_timestamp()
-        .unwrap_or_else(|_| "unknown".into())
+    match table.get_timeline().get_latest_commit_timestamp() {
+        Ok(timestamp) => timestamp,
+        Err(hudi::error::CoreError::TimelineNoCommit) => "no_commit".into(),
+        Err(_) => "unknown".into(),
+    }
 }
 
 /// Collect a table's summary line and file list via the kernel.
@@ -1977,6 +1977,44 @@ pub(crate) mod tests {
 
     fn total_rows(batches: &[RecordBatch]) -> u64 {
         batches.iter().map(|b| b.num_rows() as u64).sum()
+    }
+
+    #[test]
+    fn first_merge_rechecks_the_uncommitted_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records");
+        let target = path.to_str().unwrap();
+        let row = RecordBatch::try_from_iter(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![1])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        create_table(target, &[], "id", false, &row.schema(), None).unwrap();
+        let snapshot = || table_snapshot_id(&open_table(target, None, None).unwrap().table);
+        let initial = snapshot();
+        assert_eq!(initial, "no_commit");
+        let merge = |expected| {
+            let batch = RecordBatch::try_from_iter(vec![
+                (
+                    "id",
+                    Arc::new(Int64Array::from(vec![2])) as arrow::array::ArrayRef,
+                ),
+                ("marker", Arc::new(StringArray::from(vec![None::<&str>]))),
+            ])
+            .unwrap();
+            write_table(target, &[], batch, 4, Some(expected), false)
+        };
+        assert!(merge("unknown".into())
+            .unwrap_err()
+            .contains("snapshot changed"));
+        // Another writer commits a different key between planning and execution.
+        write_table(target, &[], row, 0, None, false).unwrap();
+        let committed = snapshot();
+        assert_ne!(committed, initial);
+        assert!(merge(initial).unwrap_err().contains("snapshot changed"));
+        assert_eq!(snapshot(), committed);
+        merge(committed.clone()).unwrap();
+        assert_ne!(snapshot(), committed);
     }
 
     #[test]
