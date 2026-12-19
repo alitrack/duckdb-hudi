@@ -232,7 +232,14 @@ column's type exactly. Other predicates (floats, timestamps, `OR`, `IS NULL`,
 `LIKE`, functions, nested fields) are evaluated by DuckDB alone. Every pushed
 filter is evaluated by DuckDB as well, so a predicate the kernel cannot use
 only costs pruning, never rows. Time travel and incremental reads prune the
-same way; data-column filters on an incremental read mask rows only.
+same way. Data-column filters on an incremental read mask rows only.
+
+With hudi-rs 0.7, tables with a `column_stats` metadata index can have
+unsafe file bounds after a column changes type ([apache/hudi-rs#1279](https://github.com/apache/hudi-rs/issues/1279)).
+On these tables the scan keeps partition pruning and can use the record
+index for simple string keys. Other data predicates still filter rows but
+may read more files. `Hudi Filters` lists the row predicates. Check `File Slices`
+to see how many slices the planner kept.
 
 `read_hudi` also accepts DuckDB's table filters, the ones `EXPLAIN` lists under
 `Filters` (comparisons, `IN`, `IS NULL`, `OR` on one column, ...), and the

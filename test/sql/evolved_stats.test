@@ -1,0 +1,61 @@
+# name: test/sql/evolved_stats.test
+# description: numeric file bounds are unsafe for string predicates (apache/hudi-rs#1279)
+# group: [hudi]
+
+require hudi
+
+statement ok
+CREATE TEMP TABLE evolved_ref AS SELECT id, v FROM hudi_scan('test/fixture/int_to_string_cow');
+
+query TT
+SELECT id, v FROM evolved_ref ORDER BY id;
+----
+k1	9
+k2	50
+k3	100
+k4	7
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM hudi_scan('test/fixture/int_to_string_cow') WHERE v='9';
+----
+k1
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM read_hudi('test/fixture/int_to_string_cow') WHERE v='50';
+----
+k2
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM hudi_scan('test/fixture/int_to_string_cow') WHERE v='100';
+----
+k3
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM read_hudi('test/fixture/int_to_string_cow') WHERE v='7';
+----
+k4
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM hudi_scan('test/fixture/int_to_string_cow') WHERE v>='5';
+----
+k1,k2,k4
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM read_hudi('test/fixture/int_to_string_cow') WHERE v<'2';
+----
+k3
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM hudi_scan('test/fixture/int_to_string_cow') WHERE v IN ('50','7');
+----
+k2,k4
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM read_hudi('test/fixture/int_to_string_cow') WHERE v BETWEEN '1' AND '6';
+----
+k2,k3
+
+query T
+SELECT coalesce(string_agg(id, ',' ORDER BY id), '-') FROM hudi_scan('test/fixture/int_to_string_cow') WHERE v='none';
+----
+-

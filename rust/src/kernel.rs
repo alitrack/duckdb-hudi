@@ -1339,6 +1339,65 @@ fn planned_base_file_sizes(table: &Table, slices: &[FileSlice]) -> Vec<(ObjectPa
     files
 }
 
+// hudi-rs 0.7 casts old column_stats bounds to the current type even when
+// ordering changes (apache/hudi-rs#1279). Until #1300 ships, pass only
+// partition and stable metadata predicates to file selection on such tables.
+// slice_read_options still applies every original predicate to the rows.
+async fn guard_stats_pruning(table: &Table, filters: &mut Vec<Filter>) {
+    if filters.is_empty() || !table.is_metadata_table_enabled() {
+        return;
+    }
+    let indexes = table.get_metadata_table_partitions();
+    if !indexes.iter().any(|p| p == "column_stats") {
+        return;
+    }
+    let config = &table.hudi_configs;
+    let partitions: Vec<String> = config
+        .get_or_default(HudiTableConfig::PartitionFields)
+        .into();
+    // A simple string key is stored verbatim. Ask the record index about
+    // the fixed-type metadata field, never the evolving data column. Avoid
+    // guessing the encoding of composite or custom keys.
+    let raw = |key: HudiTableConfig| config.get_raw(key.as_ref());
+    let key = raw(HudiTableConfig::RecordKeyFields).unwrap_or_default();
+    let simple_lookup = |f: &Filter| {
+        f.field == key
+            && matches!(
+                f.operator,
+                hudi::expr::ExprOperator::Eq | hudi::expr::ExprOperator::In
+            )
+    };
+    let use_index = indexes.iter().any(|p| p == "record_index")
+        && raw(HudiTableConfig::KeyGeneratorClass).is_none()
+        && raw(HudiTableConfig::KeyGeneratorType) == Some("SIMPLE")
+        && raw(HudiTableConfig::PopulatesMetaFields).is_none_or(|v| v.eq_ignore_ascii_case("true"))
+        && !key.contains(',')
+        && filters.iter().any(simple_lookup)
+        && table.get_schema().await.is_ok_and(|schema| {
+            schema.field_with_name(key).is_ok_and(|f| {
+                matches!(
+                    f.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                )
+            })
+        });
+    filters.retain_mut(|f| {
+        if partitions.contains(&f.field)
+            || matches!(
+                f.field.as_str(),
+                "_hoodie_record_key" | "_hoodie_partition_path"
+            )
+        {
+            return true;
+        }
+        if use_index && simple_lookup(f) {
+            f.field = "_hoodie_record_key".into();
+            return true;
+        }
+        false
+    });
+}
+
 /// Resolve the slices and reader of the read that `args` and `filters` describe.
 pub fn plan_scan(
     opened: &OpenedTable,
@@ -1362,6 +1421,7 @@ pub fn plan_scan(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     runtime().block_on(async {
+        guard_stats_pruning(table, &mut options.filters).await;
         let slices = table
             .get_file_slices(&options)
             .await
