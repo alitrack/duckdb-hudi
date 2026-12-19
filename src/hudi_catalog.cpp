@@ -12,6 +12,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -232,8 +233,63 @@ public:
 		retired.push_back(std::move(table));
 		version++;
 	}
-	void Alter(CatalogTransaction, AlterInfo &) override {
-		RejectDDL();
+	void Alter(CatalogTransaction transaction, AlterInfo &info) override {
+		if (info.type != AlterType::ALTER_TABLE || info.GetQualifiedName().Name() != "records" ||
+		    info.Cast<AlterTableInfo>().alter_table_type != AlterTableType::ADD_COLUMN) {
+			RejectDDL();
+		}
+		auto &context = transaction.GetContext();
+		CheckHudiWriteTarget(context, path);
+		lock_guard<mutex> guard(table_lock);
+		if (!table) {
+			throw CatalogException("Hudi table does not exist");
+		}
+		auto &add = info.Cast<AlterTableInfo>().Cast<AddColumnInfo>();
+		auto &col = add.new_column;
+		auto &columns = table->GetColumns();
+		auto scan = BindHudiAttachedScan(context, path, budget);
+		if (scan->raw_names != columns.GetColumnNames() || scan->types != columns.GetColumnTypes()) {
+			throw BinderException("Hudi table schema changed; detach and reattach the table");
+		}
+		if (columns.ColumnExists(col.Name())) {
+			if (add.if_column_not_exists) {
+				return;
+			}
+			throw CatalogException("Hudi column already exists");
+		}
+		// DuckDB expands NOT NULL / UNIQUE into a plain ADD followed by a constraint.
+		// Reject before the first step can publish an irreversible schema change.
+		if (!context.ActiveQueryIsLastStatement() || col.CompressionType() != CompressionType::COMPRESSION_AUTO ||
+		    col.HasDefaultValue() || col.Generated() || add.add_column_constraints.add_not_null ||
+		    add.add_column_constraints.add_unique || col.Type().HasAlias() ||
+		    (col.Type().id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(col.Type()).empty())) {
+			throw NotImplementedException("Hudi ADD COLUMN requires a nullable column without constraints or default");
+		}
+		switch (col.Type().id()) {
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::BLOB:
+			break;
+		default:
+			throw NotImplementedException("Unsupported Hudi ADD COLUMN type");
+		}
+		// Allocate the replacement before publishing. Bound plans still reference the old entry.
+		CreateTableInfo next(*this, Identifier("records"));
+		for (auto &old : columns.Logical()) {
+			next.columns.AddColumn(old.Copy());
+		}
+		next.columns.AddColumn(col.Copy());
+		next.columns.Finalize();
+		auto replacement = make_uniq<HudiAttachedTable>(catalog, *this, next, path, table->key, table->ordering, budget);
+		retired.reserve(retired.size() + 1);
+		AddHudiColumn(context, path, col.Name().GetIdentifierName(), col.Type(), scan->snapshot_id);
+		retired.push_back(std::move(table));
+		table = std::move(replacement);
+		version++;
 	}
 
 	void LoadTable(ClientContext &context) {

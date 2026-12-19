@@ -554,6 +554,9 @@ fn bind_write_target(
     }
 }
 
+#[path = "alter.rs"]
+pub mod alter;
+
 pub fn compact_table(target: &str, secret: &[(String, String)]) -> Result<u64, String> {
     let (mut builder, _lease) = bind_write_target(target, secret)?;
     runtime().block_on(async {
@@ -2247,6 +2250,35 @@ pub(crate) mod tests {
 
     fn total_rows(batches: &[RecordBatch]) -> u64 {
         batches.iter().map(|b| b.num_rows() as u64).sum()
+    }
+
+    #[test]
+    fn alter_rejects_stale_snapshots_and_invalidates_planned_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records");
+        let target = path.to_str().unwrap();
+        let row = RecordBatch::try_from_iter(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![1])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        create_table(target, &[], "id", false, &row.schema(), None).unwrap();
+        let snapshot = || table_snapshot_id(&open_table(target, None, None).unwrap().table);
+        let initial = snapshot();
+        let add = |name: &str, expected: &str| {
+            let column = Schema::new(vec![Field::new(name, DataType::Utf8, true)]);
+            alter::add_column(target, &[], &column, expected)
+        };
+        add("source", &initial).unwrap();
+        let committed = snapshot();
+        assert_ne!(initial, committed);
+        for invalid in [&initial[..], "unknown"] {
+            assert!(add("other", invalid).unwrap_err().contains("snapshot changed"));
+        }
+        assert!(write_table(target, &[], row, 1, Some(initial), false)
+            .unwrap_err()
+            .contains("snapshot changed"));
+        assert_eq!(snapshot(), committed);
     }
 
     #[test]

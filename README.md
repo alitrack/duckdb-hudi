@@ -239,7 +239,29 @@ After an interrupted operation or an ambiguous publication error, verify the
 prefix and resolve the reservation before writing to it again. The table
 path cannot be reused while the reservation exists.
 
-Transactional schema evolution through ALTER TABLE remains unsupported.
+### Add a nullable column
+
+```sql
+ATTACH '/warehouse/events' AS events (TYPE hudi);
+ALTER TABLE events.main.records ADD COLUMN source VARCHAR;
+ALTER TABLE events.main.records ADD COLUMN IF NOT EXISTS retries INTEGER;
+```
+
+On writable v8/v9 CoW and MoR attachments with the standard layout 2
+`.hoodie/timeline` directory, ADD COLUMN publishes one completed `ALTER_SCHEMA`
+instant without rewriting data files. Existing rows read as NULL. The current
+attachment sees the new column immediately. Detach and reattach other bindings
+that still hold the old schema. For additive changes, `as_of` at an earlier
+active commit exposes the columns present then. This requires reading historical
+schema metadata. Type changes still use hudi-rs reader types.
+
+Use a plain BOOLEAN, INTEGER, BIGINT, FLOAT, DOUBLE, VARCHAR or BLOB column
+with an ASCII Avro field name outside the reserved `_hoodie_` prefix. Defaults,
+constraints, generated columns, renames, drops and type changes are unsupported.
+Use autocommit and a single writer. The extension rechecks the snapshot under
+its process-local write lease. External writers must be coordinated separately.
+S3 requires conditional object creation. If the response to a PUT is lost,
+inspect the timeline and reattach before retrying.
 
 Run the integration check with the matching DuckDB CLI and a local unsigned build.
 

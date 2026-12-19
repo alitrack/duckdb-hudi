@@ -108,6 +108,8 @@ int hudi_table_write(const char *path, const char *const *secret_keys, const cha
                      const char *expected_snapshot, bool cow_only);
 int hudi_table_drop(const char *path, const char *const *secret_keys, const char *const *secret_values,
                     size_t secret_count);
+int hudi_add_column(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                    size_t secret_count, const struct ArrowSchema *column, const char *snapshot);
 int hudi_table_create(const char *path, const char *const *secret_keys, const char *const *secret_values,
                       size_t secret_count, const char *key, bool merge_on_read, const struct ArrowSchema *schema,
                       struct ArrowArray *array);
@@ -136,7 +138,7 @@ int hudi_table_is_current(const HudiTable *table, int *out);
 // commit, or "unknown" on lookup failure. Free with hudi_string_free.
 int hudi_table_snapshot_id(const HudiTable *table, char **out);
 // Exports the table's read schema into out.
-int hudi_table_schema(const HudiTable *table, struct ArrowSchema *out);
+int hudi_table_schema(const HudiTable *table, const char *as_of, struct ArrowSchema *out);
 // kind 0: the hudi_info summary line; 1: the hudi_files listing. Free the
 // result with hudi_string_free.
 int hudi_table_describe(const HudiTable *table, int kind, char **out);

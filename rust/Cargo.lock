@@ -1577,6 +1577,7 @@ dependencies = [
  "arrow-cast",
  "async-trait",
  "bytes",
+ "chrono",
  "futures",
  "hudi",
  "liblzma-sys",

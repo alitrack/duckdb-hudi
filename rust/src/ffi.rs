@@ -146,6 +146,25 @@ pub unsafe extern "C" fn hudi_table_write(
     })
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn hudi_add_column(
+    path: *const c_char,
+    secret_keys: *const *const c_char,
+    secret_values: *const *const c_char,
+    secret_count: usize,
+    column: *const FFI_ArrowSchema,
+    snapshot: *const c_char,
+) -> i32 {
+    guarded(|| {
+        kernel::alter::add_column(
+            required_str(path, "table path")?,
+            &read_secret_fields(secret_keys, secret_values, secret_count)?,
+            &Schema::try_from(column.as_ref().ok_or("missing column")?).map_err(|e| e.to_string())?,
+            required_str(snapshot, "snapshot")?,
+        )
+    })
+}
+
 /// Create a table, optionally with the first batch of rows.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_create(
@@ -372,6 +391,7 @@ pub unsafe extern "C" fn hudi_table_is_current(table: *const HudiTable, out: *mu
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_schema(
     table: *const HudiTable,
+    as_of: *const c_char,
     out: *mut std::ffi::c_void,
 ) -> i32 {
     guarded(|| {
@@ -379,7 +399,10 @@ pub unsafe extern "C" fn hudi_table_schema(
         if out.is_null() {
             return Err("hudi_table_schema: out is null".into());
         }
-        let exported = FFI_ArrowSchema::try_from(table.schema.as_ref())
+        let schema = kernel::alter::snapshot_schema(
+            &table.opened.table, &table.schema, optional_string(as_of, "as_of")?.as_deref(),
+        )?;
+        let exported = FFI_ArrowSchema::try_from(schema.as_ref())
             .map_err(|e| format!("hudi: cannot export schema: {e}"))?;
         std::ptr::write(out as *mut FFI_ArrowSchema, exported);
         Ok(())
@@ -667,7 +690,9 @@ impl PlanRequest {
         Ok(Self {
             opened: Arc::clone(&table.opened),
             uri: table.uri.clone(),
-            schema: Arc::clone(&table.schema),
+            schema: kernel::alter::snapshot_schema(
+                &table.opened.table, &table.schema, query.as_of.as_deref(),
+            )?,
             query,
             filters: filter_specs(filters, n_filters, what)?,
         })

@@ -236,7 +236,8 @@ static void OpenTable(ClientContext &context, HudiScanBindData &bind) {
 	auto options = bind.budget.Active() ? "hoodie.duckdb.metadata.only=true;" + bind.hudi_options : bind.hudi_options;
 	bind.table = HudiTableCache::Get(context, bind.uri, options);
 	ArrowSchemaWrapper schema;
-	if (hudi_table_schema(bind.table->handle->ptr, &schema.arrow_schema) != 0) {
+	if (hudi_table_schema(bind.table->handle->ptr, bind.has_as_of ? bind.as_of.c_str() : nullptr,
+	                      &schema.arrow_schema) != 0) {
 		ThrowHudiError("hudi_scan");
 	}
 	if (schema.arrow_schema.n_children < 1) {
