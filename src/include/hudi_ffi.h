@@ -100,7 +100,8 @@ typedef enum HudiWriteOperation {
 	HUDI_UPDATE = 1,
 	HUDI_DELETE = 2,
 	HUDI_CREATE = 3,
-	HUDI_MERGE = 4
+	HUDI_MERGE = 4,
+	HUDI_MERGE_MIXED = 5
 } HudiWriteOperation;
 
 int hudi_table_write(const char *path, const char *const *secret_keys, const char *const *secret_values,

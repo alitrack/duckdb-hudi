@@ -162,23 +162,36 @@ record keys and ordering fields fixed. RETURNING and ON CONFLICT are
 unsupported. TRUNCATE deletes all current rows within the write limit and
 preserves earlier snapshots.
 
-`MERGE INTO` accepts a matched UPDATE, an unmatched INSERT, or both in one
-upsert commit. A matched DELETE can run on its own. Each clause can have an
-`AND` condition. A false or NULL condition skips the row. A statement that
-selects no rows creates no commit.
+`MERGE INTO` evaluates each match category in SQL order. The first true
+condition wins, including `DO NOTHING`. A false or NULL condition falls
+through to the next clause. `WHEN NOT MATCHED BY SOURCE` applies to target
+rows missing from the source. Only use it with a source that covers the
+intended target range.
 
 ```sql
 MERGE INTO events.main.records AS t
 USING incoming AS s ON t.id = s.id
+WHEN MATCHED AND s.removed THEN DELETE
 WHEN MATCHED AND t.label IS DISTINCT FROM s.label THEN UPDATE SET label = s.label
-WHEN NOT MATCHED THEN INSERT (id, label) VALUES (s.id, s.label);
+WHEN NOT MATCHED AND NOT s.removed THEN INSERT (id, label) VALUES (s.id, s.label);
 ```
 
-A newly created empty target can accept its first MERGE. UPDATE and INSERT check the
-selected actions against Hudi's record-key index. DELETE uses the matched
-row's stored key. Keys must be distinct among rows selected for writing.
-Multiple clauses for the same match type, `WHEN NOT MATCHED BY SOURCE`,
-mixing DELETE with other actions, and `RETURNING` remain unsupported.
+An empty target can accept its first MERGE. A statement selecting no actions
+publishes nothing. Selected keys must be distinct. DELETE uses the stored
+key. Inserts and updates must agree with the record-key index. `RETURNING`
+and `THEN ERROR` remain unsupported.
+
+If the selected rows include both deletes and upserts, hudi-rs 0.7 writes
+one `replacecommit` on CoW or MoR. This reads the full current snapshot and
+rewrites every surviving row, including rows outside the SQL predicate.
+Their Hudi commit metadata changes, so incremental consumers can see those
+rows again. Keep a single writer. The replacement requires unique stored
+keys, unchanged column types and the simple key and partition formats below.
+It is limited to 100,000 output rows and 64 MiB of accumulated Arrow arrays
+in addition to the input limits. These limits do not cap total process memory.
+A failed publication can leave pending files or metadata on storage. Inspect
+the timeline before retrying an ambiguous S3 write. Statements selecting only
+deletes or only upserts use the original key-based paths.
 
 **Partitioned attachments.** UPDATE, DELETE, MERGE and TRUNCATE support
 one stored partition column with an explicit `SIMPLE` key generator and no

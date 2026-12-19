@@ -556,6 +556,8 @@ fn bind_write_target(
 
 #[path = "alter.rs"]
 pub mod alter;
+#[path = "mixed_merge.rs"]
+mod mixed_merge;
 
 pub fn compact_table(target: &str, secret: &[(String, String)]) -> Result<u64, String> {
     let (mut builder, _lease) = bind_write_target(target, secret)?;
@@ -749,6 +751,9 @@ pub fn write_table(
         if cow_only && table.is_mor() {
             return Err("Hive Metastore read-optimized Hudi aliases are read-only; use the realtime table".into());
         }
+        if operation == 5 && expected_snapshot.is_none() {
+            return Err("mixed Hudi MERGE requires a known snapshot".into());
+        }
         if let Some(snapshot) = expected_snapshot {
             if snapshot == "unknown" || table_snapshot_id(&table) != snapshot {
                 return Err(
@@ -756,6 +761,30 @@ pub fn write_table(
                 );
             }
         }
+        // A mixed plan may select only deletes or only upserts at runtime.
+        // Keep those on the existing key-based paths, including empty targets.
+        let (operation, batch) = if operation == 5 {
+            use arrow::array::{Array, AsArray};
+            let mut batch = batch;
+            if batch.num_columns() < 3 {
+                return Err("missing mixed Hudi MERGE columns".into());
+            }
+            let flags = batch.remove_column(batch.num_columns() - 1);
+            let mask = flags.as_boolean_opt().ok_or("invalid Hudi delete mask")?;
+            if mask.null_count() != 0 {
+                return Err("NULL Hudi delete flag".into());
+            }
+            match mask.true_count() {
+                0 => (4, batch),
+                n if n == batch.num_rows() => {
+                    let keys = batch.project(&[batch.num_columns() - 1]).map_err(|e| e.to_string())?;
+                    (2, keys)
+                }
+                _ => return mixed_merge::apply(&mut table, &mut builder, batch, mask).await,
+            }
+        } else {
+            (operation, batch)
+        };
         if matches!(operation, 1 | 2 | 4) && !partition_fields(&table).is_empty() {
             return write_partitioned(&mut table, batch, operation).await;
         }
@@ -2279,6 +2308,26 @@ pub(crate) mod tests {
             .unwrap_err()
             .contains("snapshot changed"));
         assert_eq!(snapshot(), committed);
+    }
+
+    #[test]
+    fn mixed_merge_rejects_a_stale_or_missing_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records");
+        let target = path.to_str().unwrap();
+        let row = RecordBatch::try_from_iter(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![1])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        create_table(target, &[], "id", false, &row.schema(), Some(row.clone())).unwrap();
+        let snapshot = || table_snapshot_id(&open_table(target, None, None).unwrap().table);
+        let current = snapshot();
+        for expected in [None, Some("unknown".into()), Some("no_commit".into())] {
+            let error = write_table(target, &[], row.clone(), 5, expected, false).unwrap_err();
+            assert!(error.contains("snapshot"), "{error}");
+            assert_eq!(snapshot(), current);
+        }
     }
 
     #[test]
