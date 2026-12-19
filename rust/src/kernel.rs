@@ -563,6 +563,175 @@ pub fn compact_table(target: &str, secret: &[(String, String)]) -> Result<u64, S
     })
 }
 
+fn partition_fields(table: &Table) -> Vec<String> {
+    table
+        .hudi_configs
+        .get_or_default(HudiTableConfig::PartitionFields)
+        .into()
+}
+
+// The attached rowid is the stored record key. An index can return just one
+// copy even when several partitions contain that key. Check the live rows
+// independently, retaining only requested keys, before starting a write.
+async fn write_partitioned(
+    table: &mut Table,
+    mut batch: RecordBatch,
+    operation: i32,
+) -> Result<(), String> {
+    use arrow::array::{Array, ArrayRef, AsArray};
+    use futures::StreamExt;
+    use hudi::index::{HoodieIndex, HoodieKey};
+    let (field, _) = write_layout(table)?;
+    let fields = partition_fields(table);
+    let [partition] = fields.as_slice() else {
+        return Err("expected one Hudi partition column".into());
+    };
+    let hive: bool = table
+        .hudi_configs
+        .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
+        .into();
+    let text = |array: &ArrayRef| {
+        arrow_cast::cast(array.as_ref(), &DataType::Utf8).map_err(|e| e.to_string())
+    };
+    let marker = if operation == 4 {
+        let last = batch
+            .num_columns()
+            .checked_sub(1)
+            .ok_or("missing Hudi MERGE marker")?;
+        Some(text(&batch.remove_column(last))?)
+    } else {
+        None
+    };
+    let delete = operation == 2;
+    let column = if delete {
+        if batch.num_columns() != 1 {
+            return Err("Hudi DELETE requires one record key column".into());
+        }
+        batch.column(0)
+    } else {
+        batch
+            .column_by_name(&field)
+            .ok_or("missing Hudi record key")?
+    };
+    if !delete
+        && !matches!(
+            column.data_type(),
+            DataType::Utf8 | DataType::Int32 | DataType::Int64
+        )
+    {
+        return Err("partitioned Hudi writes require a VARCHAR, INTEGER or BIGINT key".into());
+    }
+    let keys = text(column)?;
+    let keys = keys.as_string::<i32>();
+    let mut requested = HashSet::new();
+    for key in keys.iter() {
+        if !requested.insert(key.ok_or("NULL Hudi record key")?) {
+            return Err("Hudi partition mutations require distinct record keys".into());
+        }
+    }
+    let options =
+        ReadOptions::default().with_projection(["_hoodie_record_key", "_hoodie_partition_path"]);
+    let mut stream = table
+        .read_stream(&options)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut stored = HashMap::new();
+    while let Some(rows) = stream.next().await {
+        let rows = rows.map_err(|e| e.to_string())?;
+        let ids = text(
+            rows.column_by_name("_hoodie_record_key")
+                .ok_or("missing stored Hudi key")?,
+        )?;
+        let paths = text(
+            rows.column_by_name("_hoodie_partition_path")
+                .ok_or("missing Hudi partition path")?,
+        )?;
+        for (id, path) in ids
+            .as_string::<i32>()
+            .iter()
+            .zip(paths.as_string::<i32>().iter())
+        {
+            let id = id.ok_or("NULL stored Hudi key")?;
+            if requested.contains(id) {
+                let path = path
+                    .filter(|s| !s.is_empty())
+                    .ok_or("empty stored Hudi partition path")?;
+                if stored.insert(id.to_owned(), path.to_owned()).is_some() {
+                    return Err("ambiguous Hudi record key across stored rows".into());
+                }
+            }
+        }
+    }
+    let mut targets = Vec::with_capacity(batch.num_rows());
+    for (i, id) in keys.iter().enumerate() {
+        let id = id.ok_or("NULL Hudi record key")?;
+        let old = stored.get(id);
+        if let Some(marker) = &marker {
+            let matched = marker.as_string::<i32>();
+            if matched.is_valid(i) != old.is_some()
+                || (matched.is_valid(i) && matched.value(i) != id)
+            {
+                return Err("Hudi MERGE action conflicts with record key existence".into());
+            }
+        } else if old.is_none() {
+            return Err("missing Hudi mutation target".into());
+        }
+        let path = if delete {
+            old.ok_or("missing Hudi DELETE target")?.clone()
+        } else {
+            // Restrict to values whose rendering is identical for SIMPLE keys
+            // with either URL encoding setting. hudi-rs generates the write path.
+            let col = batch
+                .column_by_name(partition)
+                .ok_or("missing Hudi partition field")?;
+            if col.is_null(i) {
+                return Err("NULL Hudi partition field".into());
+            }
+            let value = arrow::util::display::array_value_to_string(col.as_ref(), i)
+                .map_err(|e| e.to_string())?;
+            if value.is_empty()
+                || value.starts_with('.')
+                || !value
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_- .".contains(c))
+            {
+                return Err("unsupported Hudi partition value".into());
+            }
+            let path = if hive {
+                format!("{partition}={value}")
+            } else {
+                value
+            };
+            if old.is_some_and(|s| s != &path) {
+                return Err("Hudi cannot change partition path".into());
+            }
+            path
+        };
+        targets.push(HoodieKey {
+            record_key: id.to_owned(),
+            partition_path: path,
+        });
+    }
+    let locations = hudi::index::for_table_checked(table)
+        .await
+        .tag_location(table, &targets)
+        .await
+        .map_err(|e| e.to_string())?;
+    for target in &targets {
+        let location = locations.get(target).ok_or("missing Hudi index result")?;
+        if location.as_ref().map(|l| &l.partition_path) != stored.get(&target.record_key) {
+            return Err("Hudi index disagrees with stored partition".into());
+        }
+    }
+    if delete {
+        table.delete_keys(targets).await
+    } else {
+        table.upsert([batch]).await
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn write_table(
     target: &str,
     secret: &[(String, String)],
@@ -583,6 +752,9 @@ pub fn write_table(
                     "Hudi table snapshot changed before the write; retry the statement".into(),
                 );
             }
+        }
+        if matches!(operation, 1 | 2 | 4) && !partition_fields(&table).is_empty() {
+            return write_partitioned(&mut table, batch, operation).await;
         }
         match operation {
             0 => table.append([batch]).await,
@@ -841,12 +1013,14 @@ pub fn write_layout(table: &Table) -> Result<(String, String), String> {
     let property = |key: &str| options.get(key).map(String::as_str).unwrap_or_default();
     let key = property("hoodie.table.recordkey.fields");
     if !matches!(property("hoodie.table.version"), "8" | "9")
-        || !property("hoodie.table.partition.fields").is_empty()
         || property("hoodie.populate.meta.fields") == "false"
         || key.is_empty()
         || key.contains(',')
     {
-        return Err("Hudi SQL mutations require a v8/v9 unpartitioned table with one record key and metadata fields".to_string());
+        return Err(
+            "Hudi SQL mutations require a v8/v9 table with one record key and metadata fields"
+                .to_string(),
+        );
     }
     let ordering = property("hoodie.table.ordering.fields");
     let ordering = if ordering.is_empty() {
@@ -854,6 +1028,30 @@ pub fn write_layout(table: &Table) -> Result<(String, String), String> {
     } else {
         ordering
     };
+    let partition = property("hoodie.table.partition.fields");
+    if !partition.is_empty() && partition_fields(table).as_slice() != [partition] {
+        return Err("Hudi partition mutations require one unambiguous partition field".into());
+    }
+    if !partition.is_empty() {
+        if partition.contains(',')
+            || property("hoodie.table.keygenerator.type") != "SIMPLE"
+            || !property("hoodie.table.keygenerator.class").is_empty()
+            || property("hoodie.datasource.write.drop.partition.columns")
+                .eq_ignore_ascii_case("true")
+        {
+            return Err(
+                "Hudi partition mutations require SIMPLE keys and one stored partition field"
+                    .into(),
+            );
+        }
+        // The catalog treats these as immutable columns in UPDATE and MERGE.
+        let fixed = if ordering.is_empty() {
+            partition.to_owned()
+        } else {
+            format!("{ordering},{partition}")
+        };
+        return Ok((key.to_owned(), fixed));
+    }
     Ok((key.to_owned(), ordering.to_owned()))
 }
 

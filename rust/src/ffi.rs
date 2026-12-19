@@ -405,7 +405,7 @@ pub unsafe extern "C" fn hudi_table_snapshot_id(
     })
 }
 
-/// Fetch the record key and ordering fields for a writable Hudi attachment.
+/// Fetch the record key and immutable ordering/partition fields for an attachment.
 #[no_mangle]
 pub unsafe extern "C" fn hudi_table_write_layout(
     table: *const HudiTable,

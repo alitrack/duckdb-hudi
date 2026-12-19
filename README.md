@@ -143,7 +143,7 @@ up to 100,000 rows and 64 MiB of Arrow data. COPY always appends.
 
 ## SQL mutations and maintenance
 
-Attach an existing unpartitioned Hudi v8/v9 table with a single record key
+Attach an existing Hudi v8/v9 table with a single record key
 and populated metadata fields. The attachment exposes one table,
 `main.records`. The same local or S3 path can still be read with
 `hudi_scan`, including time travel.
@@ -174,11 +174,32 @@ WHEN MATCHED AND t.label IS DISTINCT FROM s.label THEN UPDATE SET label = s.labe
 WHEN NOT MATCHED THEN INSERT (id, label) VALUES (s.id, s.label);
 ```
 
-The target must have a completed snapshot. UPDATE and INSERT check the
+A newly created empty target can accept its first MERGE. UPDATE and INSERT check the
 selected actions against Hudi's record-key index. DELETE uses the matched
 row's stored key. Keys must be distinct among rows selected for writing.
 Multiple clauses for the same match type, `WHEN NOT MATCHED BY SOURCE`,
 mixing DELETE with other actions, and `RETURNING` remain unsupported.
+
+**Partitioned attachments.** UPDATE, DELETE, MERGE and TRUNCATE support
+one stored partition column with an explicit `SIMPLE` key generator and no
+custom generator class. Both `region=east` and `east` layouts work. Keep
+record keys unique across partitions. INSERT and COPY still append and do
+not enforce uniqueness. Mutating an ambiguous key fails even when the SQL
+predicate selects a single partition. TRUNCATE also rejects duplicate keys.
+
+```sql
+ATTACH '/warehouse/sales' AS sales (TYPE hudi);
+UPDATE sales.main.records SET label = 'done' WHERE region = 'east';
+DELETE FROM sales.main.records WHERE region = 'west' AND id = 12;
+```
+
+UPDATE and matched MERGE cannot assign partition columns. Upserts require
+VARCHAR, INTEGER or BIGINT keys and simple nonempty partition values
+(letters, digits, underscores, spaces, hyphens and dots, with no leading dot).
+The writer streams the current snapshot's key and partition metadata columns
+and checks affected keys against the Hudi index before committing. This adds
+a full projected scan even for a single-row change. Scan budgets govern the
+SQL scan only and do not bound this internal write validation.
 
 For a merge-on-read table, use `CALL hudi_compact('/path/to/table')` or pass
 the S3 table URI. The function returns the number of compacted file groups.

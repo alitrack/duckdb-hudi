@@ -115,7 +115,7 @@ int hudi_s3_table_exists(const char *path, const char *const *secret_keys, const
                          size_t secret_count, bool *exists);
 int hudi_table_compact(const char *path, const char *const *secret_keys, const char *const *secret_values,
                        size_t secret_count, uint64_t *file_groups);
-int hudi_table_write_layout(const HudiTable *table, char **record_key, char **ordering_fields);
+int hudi_table_write_layout(const HudiTable *table, char **record_key, char **immutable_fields);
 
 int hudi_table_open(const char *uri, const char *hudi_options, HudiTable **out);
 // Takes ownership of `io->ctx` whether or not the open succeeds. When `io`

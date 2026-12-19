@@ -121,7 +121,7 @@ public:
 		for (auto column : update.columns) {
 			auto name = columns.GetColumn(column).Name().GetIdentifierName();
 			if (name == key || std::find(ordering.begin(), ordering.end(), name) != ordering.end()) {
-				throw NotImplementedException("Hudi UPDATE cannot change record key or ordering columns");
+				throw NotImplementedException("Hudi UPDATE cannot change record key, ordering or partition columns");
 			}
 		}
 		// The kernel needs the complete row for matching and schema validation.
