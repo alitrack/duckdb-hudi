@@ -214,8 +214,12 @@ pub fn open_table(
     } else {
         None
     };
+    // hudi-rs builds its own store for a local table, and refuses a Windows
+    // path with backslashes; a file:// URI for the same directory opens.
+    let base_uri = hudi_table_uri(uri);
     let open = |store: Option<Arc<dyn ObjectStore>>| {
-        let mut builder = TableBuilder::from_base_uri(uri).with_options(open_opts.clone());
+        let mut builder =
+            TableBuilder::from_base_uri(base_uri.as_ref()).with_options(open_opts.clone());
         if let Some(store) = store {
             let store: Arc<dyn ObjectStore> = match &metadata {
                 Some(path) => Arc::new(crate::budget::MetadataOnly {
@@ -428,6 +432,24 @@ fn bucket_region(bucket: &str) -> Option<String> {
     }
     regions.insert(bucket.to_string(), region.clone());
     region
+}
+
+/// The URI hudi-rs is handed for a table.
+///
+/// A Windows path such as `C:\tmp\t` is not a URL and object_store refuses to
+/// build a store for it; the same path as `file:///C:/tmp/t` is. Paths that
+/// already carry a scheme, and every path on other platforms, pass through.
+fn hudi_table_uri(uri: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        let looks_local = !uri.contains("://") && uri.as_bytes().get(1) == Some(&b':');
+        if looks_local {
+            if let Ok(url) = Url::from_file_path(uri) {
+                return std::borrow::Cow::Owned(url.to_string());
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(uri)
 }
 
 fn table_url(uri: &str) -> Result<Url, String> {
@@ -749,7 +771,10 @@ pub fn write_table(
     runtime().block_on(async {
         let mut table = builder.build().await.map_err(|e| e.to_string())?;
         if cow_only && table.is_mor() {
-            return Err("Hive Metastore read-optimized Hudi aliases are read-only; use the realtime table".into());
+            return Err(
+                "Hive Metastore read-optimized Hudi aliases are read-only; use the realtime table"
+                    .into(),
+            );
         }
         if operation == 5 && expected_snapshot.is_none() {
             return Err("mixed Hudi MERGE requires a known snapshot".into());
@@ -777,7 +802,9 @@ pub fn write_table(
             match mask.true_count() {
                 0 => (4, batch),
                 n if n == batch.num_rows() => {
-                    let keys = batch.project(&[batch.num_columns() - 1]).map_err(|e| e.to_string())?;
+                    let keys = batch
+                        .project(&[batch.num_columns() - 1])
+                        .map_err(|e| e.to_string())?;
                     (2, keys)
                 }
                 _ => return mixed_merge::apply(&mut table, &mut builder, batch, mask).await,
@@ -2239,7 +2266,6 @@ pub fn stats_batches(opened: &OpenedTable) -> Result<Vec<RecordBatch>, String> {
     })
 }
 
-
 /// The result schema of a metadata function: a zero-row batch. Used by the
 /// C++ bind to learn the columns without reading any of the function's data
 /// (e.g. a `DESCRIBE` must not pay the cost of reading every base file's
@@ -2302,7 +2328,9 @@ pub(crate) mod tests {
         let committed = snapshot();
         assert_ne!(initial, committed);
         for invalid in [&initial[..], "unknown"] {
-            assert!(add("other", invalid).unwrap_err().contains("snapshot changed"));
+            assert!(add("other", invalid)
+                .unwrap_err()
+                .contains("snapshot changed"));
         }
         assert!(write_table(target, &[], row, 1, Some(initial), false)
             .unwrap_err()
@@ -3572,7 +3600,10 @@ pub(crate) mod tests {
         use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
         use parquet::file::statistics::Statistics;
         let footer = footer_of(
-            &[one_column("k", Arc::new(Int64Array::from(vec![Some(5), None])))],
+            &[one_column(
+                "k",
+                Arc::new(Int64Array::from(vec![Some(5), None])),
+            )],
             default_props(),
         );
         let schema_descr = footer.file_metadata().schema_descr().clone();
@@ -3580,15 +3611,15 @@ pub(crate) mod tests {
         // now claims u64::MAX nulls — more nulls than rows, and big enough
         // that a naive sum wraps to something "harmless".
         let corrupted = ColumnChunkMetaData::builder(schema_descr.column(0).clone())
-        .set_statistics(Statistics::new::<i64>(
-            Some(5),
-            Some(5),
-            None,
-            Some(u64::MAX),
-            false,
-        ))
-        .build()
-        .unwrap();
+            .set_statistics(Statistics::new::<i64>(
+                Some(5),
+                Some(5),
+                None,
+                Some(u64::MAX),
+                false,
+            ))
+            .build()
+            .unwrap();
         let rg = RowGroupMetaData::builder(schema_descr.into())
             .set_column_metadata(vec![corrupted])
             .set_num_rows(2)
@@ -3603,7 +3634,10 @@ pub(crate) mod tests {
         use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
         use parquet::file::statistics::Statistics;
         let footer = footer_of(
-            &[one_column("k", Arc::new(Int64Array::from(vec![Some(9), Some(7)])))],
+            &[one_column(
+                "k",
+                Arc::new(Int64Array::from(vec![Some(9), Some(7)])),
+            )],
             default_props(),
         );
         let schema_descr = footer.file_metadata().schema_descr().clone();
