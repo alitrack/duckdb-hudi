@@ -21,6 +21,8 @@ PhysicalOperator &PlanHudiWrite(PhysicalPlanGenerator &planner, PhysicalOperator
                                 HudiCreateOptions create = {});
 void CreateHudiTable(ClientContext &context, const string &path, const HudiCreateOptions &create,
                      const vector<LogicalType> &types, const vector<string> &names);
+void AddHudiColumn(ClientContext &context, const string &path, const string &name,
+                   const LogicalType &type, const string &snapshot);
 void DropHudiTable(ClientContext &context, const string &path);
 bool HudiTableExists(ClientContext &context, const string &path);
 

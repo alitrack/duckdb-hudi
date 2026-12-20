@@ -6,6 +6,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/table_column.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -139,7 +140,12 @@ shared_ptr<HudiPlanHandle> HudiScanBindData::EnsurePlan() {
 				throw InternalException("hudi_scan: a plan dropped a filter of the plan its column bounds came from");
 			}
 		}
-		plan = CreatePlan(*this, filters);
+		auto candidate = CreatePlan(*this, filters);
+		if (budget.Active() && hudi_plan_check_budget(table->handle->ptr, candidate->ptr, budget.files,
+		                                              budget.records, budget.bytes) != 0) {
+			ThrowHudiError("hudi_scan");
+		}
+		plan = std::move(candidate);
 		planned_filters = filters;
 	}
 	return plan;
@@ -168,6 +174,19 @@ HudiPlanInfo HudiScanBindData::Totals() {
 //===--------------------------------------------------------------------===//
 // Bind
 //===--------------------------------------------------------------------===//
+
+bool HudiBudget::Set(const string &name, const Value &value) {
+	auto target = name == "max_files" ? &files : name == "max_records" ? &records : name == "max_bytes" ? &bytes : nullptr;
+	if (!target) {
+		return false;
+	}
+	auto text = value.ToString();
+	if (value.IsNull() || text.empty() || text.find_first_not_of("0123456789") != string::npos ||
+	    !TryCast::Operation<string_t, int64_t>(string_t(text), *target)) {
+		throw InvalidInputException("hudi_scan: %s must be a non-negative BIGINT", name);
+	}
+	return true;
+}
 
 static bool NamedParameter(const TableFunctionBindInput &input, const string &name, string &value) {
 	auto entry = input.named_parameters.find(Identifier(name));
@@ -212,9 +231,13 @@ static string SchemaFingerprint(const vector<string> &raw_names, const vector<Lo
 
 // Opens the table of `bind` and reads its schema.
 static void OpenTable(ClientContext &context, HudiScanBindData &bind) {
-	bind.table = HudiTableCache::Get(context, bind.uri, bind.hudi_options);
+	// Keep metadata-only planning handles separate from normal scans. Rust
+	// strips the private prefix before passing any options to hudi-rs.
+	auto options = bind.budget.Active() ? "hoodie.duckdb.metadata.only=true;" + bind.hudi_options : bind.hudi_options;
+	bind.table = HudiTableCache::Get(context, bind.uri, options);
 	ArrowSchemaWrapper schema;
-	if (hudi_table_schema(bind.table->handle->ptr, &schema.arrow_schema) != 0) {
+	if (hudi_table_schema(bind.table->handle->ptr, bind.has_as_of ? bind.as_of.c_str() : nullptr,
+	                      &schema.arrow_schema) != 0) {
 		ThrowHudiError("hudi_scan");
 	}
 	if (schema.arrow_schema.n_children < 1) {
@@ -255,10 +278,11 @@ static void SelectAttachedColumns(HudiScanBindData &bind) {
 	bind.schema_fingerprint = SchemaFingerprint(bind.raw_names, bind.types);
 }
 
-unique_ptr<HudiScanBindData> BindHudiAttachedScan(ClientContext &context, const string &uri) {
+unique_ptr<HudiScanBindData> BindHudiAttachedScan(ClientContext &context, const string &uri, HudiBudget budget) {
 	auto bind = make_uniq<HudiScanBindData>();
 	bind->uri = uri;
 	bind->attached = true;
+	bind->budget = budget;
 	OpenTable(context, *bind);
 	SelectAttachedColumns(*bind);
 	return bind;
@@ -285,6 +309,12 @@ static unique_ptr<FunctionData> HudiScanBind(ClientContext &context, TableFuncti
 	result->has_start = NamedParameter(input, "start", result->start);
 	result->has_end = NamedParameter(input, "end", result->end);
 	NamedParameter(input, "hudi_option", result->hudi_options);
+	for (auto name : {"max_files", "max_records", "max_bytes"}) {
+		auto it = input.named_parameters.find(Identifier(name));
+		if (it != input.named_parameters.end()) {
+			result->budget.Set(name, it->second);
+		}
+	}
 	if (result->has_as_of) { RejectEmbeddedNul(result->as_of, fn_name, "as_of"); }
 	if (result->has_start) { RejectEmbeddedNul(result->start, fn_name, "start"); }
 	if (result->has_end) { RejectEmbeddedNul(result->end, fn_name, "end"); }
@@ -641,6 +671,10 @@ static unique_ptr<NodeStatistics> HudiScanCardinality(ClientContext &context, co
 		return nullptr;
 	}
 	auto &bind = bind_data_p->CastNoConst<HudiScanBindData>();
+	// Budgeted plans have no footer estimates. Wait for final pushdown.
+	if (bind.budget.Active()) {
+		return nullptr;
+	}
 	auto info = bind.EnsurePlan()->Info();
 	if (info.row_estimate < 0) {
 		return nullptr;
@@ -658,7 +692,7 @@ static unique_ptr<NodeStatistics> HudiScanCardinality(ClientContext &context, co
 static unique_ptr<BaseStatistics> HudiScanStatistics(ClientContext &context, const FunctionData *bind_data_p,
                                                      column_t column_index) {
 	auto &bind = bind_data_p->CastNoConst<HudiScanBindData>();
-	if (IsVirtualColumn(column_index) || column_index >= bind.names.size()) {
+	if (bind.budget.Active() || IsVirtualColumn(column_index) || column_index >= bind.names.size()) {
 		return nullptr;
 	}
 	auto &type = bind.types[column_index];
@@ -737,6 +771,9 @@ void HudiScanBindData::Serialize(Serializer &serializer) {
 	serializer.WriteProperty(111, "snapshot_id", snapshot_id);
 	serializer.WriteProperty(112, "schema_fingerprint", schema_fingerprint);
 	serializer.WriteProperty(113, "attached", attached);
+	serializer.WriteProperty(114, "max_files", budget.files);
+	serializer.WriteProperty(115, "max_records", budget.records);
+	serializer.WriteProperty(116, "max_bytes", budget.bytes);
 }
 
 unique_ptr<HudiScanBindData> HudiScanBindData::Deserialize(Deserializer &deserializer) {
@@ -758,6 +795,9 @@ unique_ptr<HudiScanBindData> HudiScanBindData::Deserialize(Deserializer &deseria
 	deserializer.ReadProperty(111, "snapshot_id", planned_snapshot);
 	deserializer.ReadProperty(112, "schema_fingerprint", planned_schema);
 	deserializer.ReadPropertyWithDefault(113, "attached", result->attached);
+	deserializer.ReadPropertyWithExplicitDefault(114, "max_files", result->budget.files, int64_t(-1));
+	deserializer.ReadPropertyWithExplicitDefault(115, "max_records", result->budget.records, int64_t(-1));
+	deserializer.ReadPropertyWithExplicitDefault(116, "max_bytes", result->budget.bytes, int64_t(-1));
 	// Within a statement this is the entry the scan read, so the copy sees the
 	// same snapshot.
 	OpenTable(context, *result);
@@ -837,7 +877,10 @@ TableFunction HudiReadFunction() {
 		options.Add("as_of", LogicalType::VARCHAR)
 		    .Add("start", LogicalType::VARCHAR)
 		    .Add("end", LogicalType::VARCHAR)
-		    .Add("hudi_option", LogicalType::VARCHAR);
+		    .Add("hudi_option", LogicalType::VARCHAR)
+		    .Add("max_files", LogicalType::VARCHAR)
+		    .Add("max_records", LogicalType::VARCHAR)
+		    .Add("max_bytes", LogicalType::VARCHAR);
 	});
 	function.projection_pushdown = true;
 	function.filter_pushdown = true;

@@ -181,6 +181,8 @@ pub struct OpenedTable {
     // The kernel's file-system view keeps the file groups each plan listed and
     // pruned, so plans of one table must not interleave.
     plan_lock: Mutex<()>,
+    // Only admitted scans can construct a reader with unrestricted storage.
+    data_builder: Option<TableBuilder>,
 }
 
 /// Open the table at `uri` with the `hudi_option` pairs (cloud credentials, read
@@ -194,14 +196,38 @@ pub fn open_table(
     hudi_options: Option<String>,
     io: Option<FileIo>,
 ) -> Result<OpenedTable, String> {
+    // The private prefix also separates metadata-only handles in the C++ cache.
+    let (budgeted, hudi_options) = match hudi_options
+        .as_deref()
+        .and_then(|s| s.strip_prefix("hoodie.duckdb.metadata.only=true;"))
+    {
+        Some(rest) => (true, (!rest.is_empty()).then(|| rest.to_owned())),
+        None => (false, hudi_options),
+    };
     let args = HudiQueryArgs {
         hudi_options,
         ..Default::default()
     };
     let open_opts = parse_hudi_option(&args)?;
+    let metadata = if budgeted {
+        Some(store_path(&table_url(uri)?, ".hoodie")?)
+    } else {
+        None
+    };
+    // hudi-rs builds its own store for a local table, and refuses a Windows
+    // path with backslashes; a file:// URI for the same directory opens.
+    let base_uri = hudi_table_uri(uri);
     let open = |store: Option<Arc<dyn ObjectStore>>| {
-        let mut builder = TableBuilder::from_base_uri(uri).with_options(open_opts.clone());
+        let mut builder =
+            TableBuilder::from_base_uri(base_uri.as_ref()).with_options(open_opts.clone());
         if let Some(store) = store {
+            let store: Arc<dyn ObjectStore> = match &metadata {
+                Some(path) => Arc::new(crate::budget::MetadataOnly {
+                    inner: store,
+                    metadata: path.clone(),
+                }),
+                None => store,
+            };
             builder = builder.with_object_store(store);
         }
         runtime().block_on(builder.build())
@@ -212,15 +238,24 @@ pub fn open_table(
     let engine_io = engine_store.is_some();
     // A URI or options no store can be built from are left to hudi-rs, which
     // reports the same error.
-    let own_store = || remote_object_store(uri, &open_opts).ok().flatten();
-    let store = engine_store
-        .clone()
-        .map(|store| store as Arc<dyn ObjectStore>)
-        .or_else(own_store);
+    let own_store = || -> Result<Option<Arc<dyn ObjectStore>>, String> {
+        if !budgeted {
+            return Ok(remote_object_store(uri, &open_opts).ok().flatten());
+        }
+        let url = table_url(uri)?;
+        let options = fallback_storage_options(&open_opts, std::env::vars());
+        build_object_store(&url, options)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    };
+    let store = match &engine_store {
+        Some(store) => Some(store.clone() as Arc<dyn ObjectStore>),
+        None => own_store()?,
+    };
     let failed = |e| format!("failed to open Hudi table at {uri}: {e}");
     let (table, engine_store, store) = match open(store.clone()) {
         Err(e) if engine_io && is_engine_access_denied(&e) => {
-            let own = own_store();
+            let own = own_store()?;
             match open(own.clone()) {
                 Ok(table) => (table, None, own),
                 Err(fallback) => {
@@ -236,7 +271,17 @@ pub fn open_table(
     let footer_store = store
         .clone()
         .or_else(|| own_object_store(&table, &open_opts));
+    let data_builder = if budgeted {
+        Some(
+            TableBuilder::from_base_uri(uri)
+                .with_options(open_opts)
+                .with_object_store(store.clone().ok_or("missing budgeted scan storage")?),
+        )
+    } else {
+        None
+    };
     Ok(OpenedTable {
+        data_builder,
         table,
         hudi_options: args.hudi_options,
         engine_io: engine_store.is_some(),
@@ -389,6 +434,24 @@ fn bucket_region(bucket: &str) -> Option<String> {
     region
 }
 
+/// The URI hudi-rs is handed for a table.
+///
+/// A Windows path such as `C:\tmp\t` is not a URL and object_store refuses to
+/// build a store for it; the same path as `file:///C:/tmp/t` is. Paths that
+/// already carry a scheme, and every path on other platforms, pass through.
+fn hudi_table_uri(uri: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        let looks_local = !uri.contains("://") && uri.as_bytes().get(1) == Some(&b':');
+        if looks_local {
+            if let Ok(url) = Url::from_file_path(uri) {
+                return std::borrow::Cow::Owned(url.to_string());
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(uri)
+}
+
 fn table_url(uri: &str) -> Result<Url, String> {
     Url::parse(uri)
         .or_else(|_| Url::from_directory_path(uri).map_err(|_| "not an absolute path"))
@@ -513,6 +576,11 @@ fn bind_write_target(
     }
 }
 
+#[path = "alter.rs"]
+pub mod alter;
+#[path = "mixed_merge.rs"]
+mod mixed_merge;
+
 pub fn compact_table(target: &str, secret: &[(String, String)]) -> Result<u64, String> {
     let (mut builder, _lease) = bind_write_target(target, secret)?;
     runtime().block_on(async {
@@ -520,6 +588,175 @@ pub fn compact_table(target: &str, secret: &[(String, String)]) -> Result<u64, S
         let result = table.compact().await.map_err(|e| e.to_string())?;
         Ok(result.num_file_groups as u64)
     })
+}
+
+fn partition_fields(table: &Table) -> Vec<String> {
+    table
+        .hudi_configs
+        .get_or_default(HudiTableConfig::PartitionFields)
+        .into()
+}
+
+// The attached rowid is the stored record key. An index can return just one
+// copy even when several partitions contain that key. Check the live rows
+// independently, retaining only requested keys, before starting a write.
+async fn write_partitioned(
+    table: &mut Table,
+    mut batch: RecordBatch,
+    operation: i32,
+) -> Result<(), String> {
+    use arrow::array::{Array, ArrayRef, AsArray};
+    use futures::StreamExt;
+    use hudi::index::{HoodieIndex, HoodieKey};
+    let (field, _) = write_layout(table)?;
+    let fields = partition_fields(table);
+    let [partition] = fields.as_slice() else {
+        return Err("expected one Hudi partition column".into());
+    };
+    let hive: bool = table
+        .hudi_configs
+        .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
+        .into();
+    let text = |array: &ArrayRef| {
+        arrow_cast::cast(array.as_ref(), &DataType::Utf8).map_err(|e| e.to_string())
+    };
+    let marker = if operation == 4 {
+        let last = batch
+            .num_columns()
+            .checked_sub(1)
+            .ok_or("missing Hudi MERGE marker")?;
+        Some(text(&batch.remove_column(last))?)
+    } else {
+        None
+    };
+    let delete = operation == 2;
+    let column = if delete {
+        if batch.num_columns() != 1 {
+            return Err("Hudi DELETE requires one record key column".into());
+        }
+        batch.column(0)
+    } else {
+        batch
+            .column_by_name(&field)
+            .ok_or("missing Hudi record key")?
+    };
+    if !delete
+        && !matches!(
+            column.data_type(),
+            DataType::Utf8 | DataType::Int32 | DataType::Int64
+        )
+    {
+        return Err("partitioned Hudi writes require a VARCHAR, INTEGER or BIGINT key".into());
+    }
+    let keys = text(column)?;
+    let keys = keys.as_string::<i32>();
+    let mut requested = HashSet::new();
+    for key in keys.iter() {
+        if !requested.insert(key.ok_or("NULL Hudi record key")?) {
+            return Err("Hudi partition mutations require distinct record keys".into());
+        }
+    }
+    let options =
+        ReadOptions::default().with_projection(["_hoodie_record_key", "_hoodie_partition_path"]);
+    let mut stream = table
+        .read_stream(&options)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut stored = HashMap::new();
+    while let Some(rows) = stream.next().await {
+        let rows = rows.map_err(|e| e.to_string())?;
+        let ids = text(
+            rows.column_by_name("_hoodie_record_key")
+                .ok_or("missing stored Hudi key")?,
+        )?;
+        let paths = text(
+            rows.column_by_name("_hoodie_partition_path")
+                .ok_or("missing Hudi partition path")?,
+        )?;
+        for (id, path) in ids
+            .as_string::<i32>()
+            .iter()
+            .zip(paths.as_string::<i32>().iter())
+        {
+            let id = id.ok_or("NULL stored Hudi key")?;
+            if requested.contains(id) {
+                let path = path
+                    .filter(|s| !s.is_empty())
+                    .ok_or("empty stored Hudi partition path")?;
+                if stored.insert(id.to_owned(), path.to_owned()).is_some() {
+                    return Err("ambiguous Hudi record key across stored rows".into());
+                }
+            }
+        }
+    }
+    let mut targets = Vec::with_capacity(batch.num_rows());
+    for (i, id) in keys.iter().enumerate() {
+        let id = id.ok_or("NULL Hudi record key")?;
+        let old = stored.get(id);
+        if let Some(marker) = &marker {
+            let matched = marker.as_string::<i32>();
+            if matched.is_valid(i) != old.is_some()
+                || (matched.is_valid(i) && matched.value(i) != id)
+            {
+                return Err("Hudi MERGE action conflicts with record key existence".into());
+            }
+        } else if old.is_none() {
+            return Err("missing Hudi mutation target".into());
+        }
+        let path = if delete {
+            old.ok_or("missing Hudi DELETE target")?.clone()
+        } else {
+            // Restrict to values whose rendering is identical for SIMPLE keys
+            // with either URL encoding setting. hudi-rs generates the write path.
+            let col = batch
+                .column_by_name(partition)
+                .ok_or("missing Hudi partition field")?;
+            if col.is_null(i) {
+                return Err("NULL Hudi partition field".into());
+            }
+            let value = arrow::util::display::array_value_to_string(col.as_ref(), i)
+                .map_err(|e| e.to_string())?;
+            if value.is_empty()
+                || value.starts_with('.')
+                || !value
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_- .".contains(c))
+            {
+                return Err("unsupported Hudi partition value".into());
+            }
+            let path = if hive {
+                format!("{partition}={value}")
+            } else {
+                value
+            };
+            if old.is_some_and(|s| s != &path) {
+                return Err("Hudi cannot change partition path".into());
+            }
+            path
+        };
+        targets.push(HoodieKey {
+            record_key: id.to_owned(),
+            partition_path: path,
+        });
+    }
+    let locations = hudi::index::for_table_checked(table)
+        .await
+        .tag_location(table, &targets)
+        .await
+        .map_err(|e| e.to_string())?;
+    for target in &targets {
+        let location = locations.get(target).ok_or("missing Hudi index result")?;
+        if location.as_ref().map(|l| &l.partition_path) != stored.get(&target.record_key) {
+            return Err("Hudi index disagrees with stored partition".into());
+        }
+    }
+    if delete {
+        table.delete_keys(targets).await
+    } else {
+        table.upsert([batch]).await
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn write_table(
@@ -534,7 +771,13 @@ pub fn write_table(
     runtime().block_on(async {
         let mut table = builder.build().await.map_err(|e| e.to_string())?;
         if cow_only && table.is_mor() {
-            return Err("Hive Metastore read-optimized Hudi aliases are read-only; use the realtime table".into());
+            return Err(
+                "Hive Metastore read-optimized Hudi aliases are read-only; use the realtime table"
+                    .into(),
+            );
+        }
+        if operation == 5 && expected_snapshot.is_none() {
+            return Err("mixed Hudi MERGE requires a known snapshot".into());
         }
         if let Some(snapshot) = expected_snapshot {
             if snapshot == "unknown" || table_snapshot_id(&table) != snapshot {
@@ -542,6 +785,35 @@ pub fn write_table(
                     "Hudi table snapshot changed before the write; retry the statement".into(),
                 );
             }
+        }
+        // A mixed plan may select only deletes or only upserts at runtime.
+        // Keep those on the existing key-based paths, including empty targets.
+        let (operation, batch) = if operation == 5 {
+            use arrow::array::{Array, AsArray};
+            let mut batch = batch;
+            if batch.num_columns() < 3 {
+                return Err("missing mixed Hudi MERGE columns".into());
+            }
+            let flags = batch.remove_column(batch.num_columns() - 1);
+            let mask = flags.as_boolean_opt().ok_or("invalid Hudi delete mask")?;
+            if mask.null_count() != 0 {
+                return Err("NULL Hudi delete flag".into());
+            }
+            match mask.true_count() {
+                0 => (4, batch),
+                n if n == batch.num_rows() => {
+                    let keys = batch
+                        .project(&[batch.num_columns() - 1])
+                        .map_err(|e| e.to_string())?;
+                    (2, keys)
+                }
+                _ => return mixed_merge::apply(&mut table, &mut builder, batch, mask).await,
+            }
+        } else {
+            (operation, batch)
+        };
+        if matches!(operation, 1 | 2 | 4) && !partition_fields(&table).is_empty() {
+            return write_partitioned(&mut table, batch, operation).await;
         }
         match operation {
             0 => table.append([batch]).await,
@@ -800,12 +1072,14 @@ pub fn write_layout(table: &Table) -> Result<(String, String), String> {
     let property = |key: &str| options.get(key).map(String::as_str).unwrap_or_default();
     let key = property("hoodie.table.recordkey.fields");
     if !matches!(property("hoodie.table.version"), "8" | "9")
-        || !property("hoodie.table.partition.fields").is_empty()
         || property("hoodie.populate.meta.fields") == "false"
         || key.is_empty()
         || key.contains(',')
     {
-        return Err("Hudi SQL mutations require a v8/v9 unpartitioned table with one record key and metadata fields".to_string());
+        return Err(
+            "Hudi SQL mutations require a v8/v9 table with one record key and metadata fields"
+                .to_string(),
+        );
     }
     let ordering = property("hoodie.table.ordering.fields");
     let ordering = if ordering.is_empty() {
@@ -813,6 +1087,30 @@ pub fn write_layout(table: &Table) -> Result<(String, String), String> {
     } else {
         ordering
     };
+    let partition = property("hoodie.table.partition.fields");
+    if !partition.is_empty() && partition_fields(table).as_slice() != [partition] {
+        return Err("Hudi partition mutations require one unambiguous partition field".into());
+    }
+    if !partition.is_empty() {
+        if partition.contains(',')
+            || property("hoodie.table.keygenerator.type") != "SIMPLE"
+            || !property("hoodie.table.keygenerator.class").is_empty()
+            || property("hoodie.datasource.write.drop.partition.columns")
+                .eq_ignore_ascii_case("true")
+        {
+            return Err(
+                "Hudi partition mutations require SIMPLE keys and one stored partition field"
+                    .into(),
+            );
+        }
+        // The catalog treats these as immutable columns in UPDATE and MERGE.
+        let fixed = if ordering.is_empty() {
+            partition.to_owned()
+        } else {
+            format!("{ordering},{partition}")
+        };
+        return Ok((key.to_owned(), fixed));
+    }
     Ok((key.to_owned(), ordering.to_owned()))
 }
 
@@ -1101,7 +1399,8 @@ pub fn hudi_read_batches(uri: &str, args: &HudiQueryArgs) -> Result<Vec<RecordBa
 /// and file pruning, and a reader that carries its timestamps. No rows are read
 /// until a slice is streamed.
 pub struct ScanPlan {
-    pub reader: FileGroupReader,
+    reader: tokio::sync::OnceCell<FileGroupReader>,
+    deferred: Option<Box<(TableBuilder, Vec<Instant>, ReadOptions)>>,
     pub slices: Vec<FileSlice>,
     /// The filters the slices were pruned with; every slice stream masks its
     /// rows with them too.
@@ -1339,6 +1638,65 @@ fn planned_base_file_sizes(table: &Table, slices: &[FileSlice]) -> Vec<(ObjectPa
     files
 }
 
+// hudi-rs 0.7 casts old column_stats bounds to the current type even when
+// ordering changes (apache/hudi-rs#1279). Until #1300 ships, pass only
+// partition and stable metadata predicates to file selection on such tables.
+// slice_read_options still applies every original predicate to the rows.
+async fn guard_stats_pruning(table: &Table, filters: &mut Vec<Filter>) {
+    if filters.is_empty() || !table.is_metadata_table_enabled() {
+        return;
+    }
+    let indexes = table.get_metadata_table_partitions();
+    if !indexes.iter().any(|p| p == "column_stats") {
+        return;
+    }
+    let config = &table.hudi_configs;
+    let partitions: Vec<String> = config
+        .get_or_default(HudiTableConfig::PartitionFields)
+        .into();
+    // A simple string key is stored verbatim. Ask the record index about
+    // the fixed-type metadata field, never the evolving data column. Avoid
+    // guessing the encoding of composite or custom keys.
+    let raw = |key: HudiTableConfig| config.get_raw(key.as_ref());
+    let key = raw(HudiTableConfig::RecordKeyFields).unwrap_or_default();
+    let simple_lookup = |f: &Filter| {
+        f.field == key
+            && matches!(
+                f.operator,
+                hudi::expr::ExprOperator::Eq | hudi::expr::ExprOperator::In
+            )
+    };
+    let use_index = indexes.iter().any(|p| p == "record_index")
+        && raw(HudiTableConfig::KeyGeneratorClass).is_none()
+        && raw(HudiTableConfig::KeyGeneratorType) == Some("SIMPLE")
+        && raw(HudiTableConfig::PopulatesMetaFields).is_none_or(|v| v.eq_ignore_ascii_case("true"))
+        && !key.contains(',')
+        && filters.iter().any(simple_lookup)
+        && table.get_schema().await.is_ok_and(|schema| {
+            schema.field_with_name(key).is_ok_and(|f| {
+                matches!(
+                    f.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                )
+            })
+        });
+    filters.retain_mut(|f| {
+        if partitions.contains(&f.field)
+            || matches!(
+                f.field.as_str(),
+                "_hoodie_record_key" | "_hoodie_partition_path"
+            )
+        {
+            return true;
+        }
+        if use_index && simple_lookup(f) {
+            f.field = "_hoodie_record_key".into();
+            return true;
+        }
+        false
+    });
+}
+
 /// Resolve the slices and reader of the read that `args` and `filters` describe.
 pub fn plan_scan(
     opened: &OpenedTable,
@@ -1362,6 +1720,7 @@ pub fn plan_scan(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     runtime().block_on(async {
+        guard_stats_pruning(table, &mut options.filters).await;
         let slices = table
             .get_file_slices(&options)
             .await
@@ -1371,16 +1730,28 @@ pub fn plan_scan(
         }
         // The reader resolves the snapshot or incremental bounds from `options`
         // and applies the commit-time filter of an incremental read per batch.
-        let reader = table
-            .create_file_group_reader_with_options(
-                Some(&options),
-                std::iter::empty::<(&str, &str)>(),
-            )
-            .await
-            .map_err(|e| format!("failed to create Hudi reader: {e}"))?;
-        let single_base_file = single_base_file(opened, &slices);
+        let reader = tokio::sync::OnceCell::new();
+        let deferred = if let Some(builder) = &opened.data_builder {
+            Some(Box::new((
+                builder.clone(),
+                table.timeline.completed_commits.clone(),
+                options,
+            )))
+        } else {
+            let value = make_reader(table, &options).await?;
+            reader
+                .set(value)
+                .map_err(|_| "reader already initialized")?;
+            None
+        };
+        let single_base_file = if deferred.is_none() {
+            single_base_file(opened, &slices)
+        } else {
+            None
+        };
         Ok(ScanPlan {
             reader,
+            deferred,
             slices,
             filters,
             single_base_file,
@@ -1407,6 +1778,13 @@ pub fn slice_read_options(
     Ok(options)
 }
 
+async fn make_reader(table: &Table, options: &ReadOptions) -> Result<FileGroupReader, String> {
+    table
+        .create_file_group_reader_with_options(Some(options), std::iter::empty::<(&str, &str)>())
+        .await
+        .map_err(|e| format!("failed to create Hudi reader: {e}"))
+}
+
 /// Open the stream of one slice's merged rows.
 pub async fn open_slice_stream(
     plan: &ScanPlan,
@@ -1414,6 +1792,17 @@ pub async fn open_slice_stream(
     options: &ReadOptions,
 ) -> Result<BoxStream<'static, hudi::error::Result<RecordBatch>>, String> {
     plan.reader
+        .get_or_try_init(|| async {
+            let (builder, commits, options) = plan.deferred.as_deref().ok_or("missing reader")?;
+            let table = builder.clone().build().await.map_err(|e| e.to_string())?;
+            if &table.timeline.completed_commits != commits {
+                return Err(
+                    "Hudi snapshot changed after budget check; retry the statement".to_owned(),
+                );
+            }
+            make_reader(&table, options).await
+        })
+        .await?
         .read_file_slice_stream(slice, options)
         .await
         .map_err(|e| format!("Hudi read failed: {e}"))
@@ -1504,15 +1893,15 @@ fn file_slice_line(uri: &str, fs: &FileSlice) -> String {
     format!("{uri}/{base}\t{kind}\t{size}\t{logs} log")
 }
 
-/// The snapshot id of the timeline a handle was opened at: the latest
-/// completed commit timestamp, `unknown` when none completed yet. Serialization
-/// round-trips carry it so a deserialize into a fresh instance can tell a
-/// newer snapshot from the one the statement was planned against.
+/// A timeline with no completed commits is a known snapshot. Its nonempty,
+/// non-timestamp token lets write_table recheck it under the write lease and
+/// reject a plan if another writer committed first. Unknown stays unwritable.
 pub fn table_snapshot_id(table: &Table) -> String {
-    table
-        .get_timeline()
-        .get_latest_commit_timestamp()
-        .unwrap_or_else(|_| "unknown".into())
+    match table.get_timeline().get_latest_commit_timestamp() {
+        Ok(timestamp) => timestamp,
+        Err(hudi::error::CoreError::TimelineNoCommit) => "no_commit".into(),
+        Err(_) => "unknown".into(),
+    }
 }
 
 /// Collect a table's summary line and file list via the kernel.
@@ -1877,7 +2266,6 @@ pub fn stats_batches(opened: &OpenedTable) -> Result<Vec<RecordBatch>, String> {
     })
 }
 
-
 /// The result schema of a metadata function: a zero-row batch. Used by the
 /// C++ bind to learn the columns without reading any of the function's data
 /// (e.g. a `DESCRIBE` must not pay the cost of reading every base file's
@@ -1917,6 +2305,95 @@ pub(crate) mod tests {
 
     fn total_rows(batches: &[RecordBatch]) -> u64 {
         batches.iter().map(|b| b.num_rows() as u64).sum()
+    }
+
+    #[test]
+    fn alter_rejects_stale_snapshots_and_invalidates_planned_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records");
+        let target = path.to_str().unwrap();
+        let row = RecordBatch::try_from_iter(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![1])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        create_table(target, &[], "id", false, &row.schema(), None).unwrap();
+        let snapshot = || table_snapshot_id(&open_table(target, None, None).unwrap().table);
+        let initial = snapshot();
+        let add = |name: &str, expected: &str| {
+            let column = Schema::new(vec![Field::new(name, DataType::Utf8, true)]);
+            alter::add_column(target, &[], &column, expected)
+        };
+        add("source", &initial).unwrap();
+        let committed = snapshot();
+        assert_ne!(initial, committed);
+        for invalid in [&initial[..], "unknown"] {
+            assert!(add("other", invalid)
+                .unwrap_err()
+                .contains("snapshot changed"));
+        }
+        assert!(write_table(target, &[], row, 1, Some(initial), false)
+            .unwrap_err()
+            .contains("snapshot changed"));
+        assert_eq!(snapshot(), committed);
+    }
+
+    #[test]
+    fn mixed_merge_rejects_a_stale_or_missing_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records");
+        let target = path.to_str().unwrap();
+        let row = RecordBatch::try_from_iter(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![1])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        create_table(target, &[], "id", false, &row.schema(), Some(row.clone())).unwrap();
+        let snapshot = || table_snapshot_id(&open_table(target, None, None).unwrap().table);
+        let current = snapshot();
+        for expected in [None, Some("unknown".into()), Some("no_commit".into())] {
+            let error = write_table(target, &[], row.clone(), 5, expected, false).unwrap_err();
+            assert!(error.contains("snapshot"), "{error}");
+            assert_eq!(snapshot(), current);
+        }
+    }
+
+    #[test]
+    fn first_merge_rechecks_the_uncommitted_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records");
+        let target = path.to_str().unwrap();
+        let row = RecordBatch::try_from_iter(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![1])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        create_table(target, &[], "id", false, &row.schema(), None).unwrap();
+        let snapshot = || table_snapshot_id(&open_table(target, None, None).unwrap().table);
+        let initial = snapshot();
+        assert_eq!(initial, "no_commit");
+        let merge = |expected| {
+            let batch = RecordBatch::try_from_iter(vec![
+                (
+                    "id",
+                    Arc::new(Int64Array::from(vec![2])) as arrow::array::ArrayRef,
+                ),
+                ("marker", Arc::new(StringArray::from(vec![None::<&str>]))),
+            ])
+            .unwrap();
+            write_table(target, &[], batch, 4, Some(expected), false)
+        };
+        assert!(merge("unknown".into())
+            .unwrap_err()
+            .contains("snapshot changed"));
+        // Another writer commits a different key between planning and execution.
+        write_table(target, &[], row, 0, None, false).unwrap();
+        let committed = snapshot();
+        assert_ne!(committed, initial);
+        assert!(merge(initial).unwrap_err().contains("snapshot changed"));
+        assert_eq!(snapshot(), committed);
+        merge(committed.clone()).unwrap();
+        assert_ne!(snapshot(), committed);
     }
 
     #[test]
@@ -3123,7 +3600,10 @@ pub(crate) mod tests {
         use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
         use parquet::file::statistics::Statistics;
         let footer = footer_of(
-            &[one_column("k", Arc::new(Int64Array::from(vec![Some(5), None])))],
+            &[one_column(
+                "k",
+                Arc::new(Int64Array::from(vec![Some(5), None])),
+            )],
             default_props(),
         );
         let schema_descr = footer.file_metadata().schema_descr().clone();
@@ -3131,15 +3611,15 @@ pub(crate) mod tests {
         // now claims u64::MAX nulls — more nulls than rows, and big enough
         // that a naive sum wraps to something "harmless".
         let corrupted = ColumnChunkMetaData::builder(schema_descr.column(0).clone())
-        .set_statistics(Statistics::new::<i64>(
-            Some(5),
-            Some(5),
-            None,
-            Some(u64::MAX),
-            false,
-        ))
-        .build()
-        .unwrap();
+            .set_statistics(Statistics::new::<i64>(
+                Some(5),
+                Some(5),
+                None,
+                Some(u64::MAX),
+                false,
+            ))
+            .build()
+            .unwrap();
         let rg = RowGroupMetaData::builder(schema_descr.into())
             .set_column_metadata(vec![corrupted])
             .set_num_rows(2)
@@ -3154,7 +3634,10 @@ pub(crate) mod tests {
         use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
         use parquet::file::statistics::Statistics;
         let footer = footer_of(
-            &[one_column("k", Arc::new(Int64Array::from(vec![Some(9), Some(7)])))],
+            &[one_column(
+                "k",
+                Arc::new(Int64Array::from(vec![Some(9), Some(7)])),
+            )],
             default_props(),
         );
         let schema_descr = footer.file_metadata().schema_descr().clone();

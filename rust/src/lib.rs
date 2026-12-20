@@ -12,5 +12,6 @@ pub mod duckdb_io;
 pub mod ffi;
 pub mod kernel;
 
+mod budget;
 mod s3;
 mod s3_ddl;

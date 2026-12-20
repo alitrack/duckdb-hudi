@@ -14,3 +14,4 @@ third_party/protoc/
 /test/fixture/cow_v6_simplekeygen_nonhivestyle/
 /test/fixture/mor_v6_simplekeygen_nonhivestyle/
 /test/fixture/cow_v6_complexkeygen_hivestyle/
+/test/fixture/int_to_string_cow/

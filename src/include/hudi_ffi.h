@@ -100,7 +100,8 @@ typedef enum HudiWriteOperation {
 	HUDI_UPDATE = 1,
 	HUDI_DELETE = 2,
 	HUDI_CREATE = 3,
-	HUDI_MERGE = 4
+	HUDI_MERGE = 4,
+	HUDI_MERGE_MIXED = 5
 } HudiWriteOperation;
 
 int hudi_table_write(const char *path, const char *const *secret_keys, const char *const *secret_values,
@@ -108,6 +109,8 @@ int hudi_table_write(const char *path, const char *const *secret_keys, const cha
                      const char *expected_snapshot, bool cow_only);
 int hudi_table_drop(const char *path, const char *const *secret_keys, const char *const *secret_values,
                     size_t secret_count);
+int hudi_add_column(const char *path, const char *const *secret_keys, const char *const *secret_values,
+                    size_t secret_count, const struct ArrowSchema *column, const char *snapshot);
 int hudi_table_create(const char *path, const char *const *secret_keys, const char *const *secret_values,
                       size_t secret_count, const char *key, bool merge_on_read, const struct ArrowSchema *schema,
                       struct ArrowArray *array);
@@ -115,7 +118,7 @@ int hudi_s3_table_exists(const char *path, const char *const *secret_keys, const
                          size_t secret_count, bool *exists);
 int hudi_table_compact(const char *path, const char *const *secret_keys, const char *const *secret_values,
                        size_t secret_count, uint64_t *file_groups);
-int hudi_table_write_layout(const HudiTable *table, char **record_key, char **ordering_fields);
+int hudi_table_write_layout(const HudiTable *table, char **record_key, char **immutable_fields);
 
 int hudi_table_open(const char *uri, const char *hudi_options, HudiTable **out);
 // Takes ownership of `io->ctx` whether or not the open succeeds. When `io`
@@ -132,12 +135,11 @@ void hudi_table_free(HudiTable *table);
 // Writes 1 into out when the table still matches its timeline in storage, 0
 // when the timeline changed and the table has to be opened again.
 int hudi_table_is_current(const HudiTable *table, int *out);
-// The snapshot id (latest completed commit timestamp) of the timeline the
-// handle was opened at; "unknown" when none completed. Free the result with
-// hudi_string_free.
+// The latest completed commit timestamp, "no_commit" before the first
+// commit, or "unknown" on lookup failure. Free with hudi_string_free.
 int hudi_table_snapshot_id(const HudiTable *table, char **out);
 // Exports the table's read schema into out.
-int hudi_table_schema(const HudiTable *table, struct ArrowSchema *out);
+int hudi_table_schema(const HudiTable *table, const char *as_of, struct ArrowSchema *out);
 // kind 0: the hudi_info summary line; 1: the hudi_files listing. Free the
 // result with hudi_string_free.
 int hudi_table_describe(const HudiTable *table, int kind, char **out);
@@ -166,6 +168,8 @@ int hudi_pending_plan_take(HudiPendingPlan *pending, HudiPlan **out);
 // Frees a handle that is not going to be taken.
 void hudi_pending_plan_free(HudiPendingPlan *pending);
 int hudi_plan_info(const HudiPlan *plan, HudiPlanInfo *out);
+// -1 means unlimited. Check before opening any slice.
+int hudi_plan_check_budget(const HudiTable *table, const HudiPlan *plan, int64_t files, int64_t records, int64_t bytes);
 
 // A column's values across every row a plan can return.
 typedef struct HudiColumnRange {

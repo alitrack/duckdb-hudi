@@ -7,15 +7,19 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/execution/operator/filter/physical_filter.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
@@ -73,9 +77,9 @@ private:
 class HudiAttachedTable : public TableCatalogEntry {
 public:
 	HudiAttachedTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info, string path_p, string key_p,
-	                  vector<string> ordering_p)
+	                  vector<string> ordering_p, HudiBudget budget_p)
 	    : TableCatalogEntry(catalog, schema, info), path(std::move(path_p)), key(std::move(key_p)),
-	      ordering(std::move(ordering_p)), columns(std::move(info.columns)) {
+	      ordering(std::move(ordering_p)), columns(std::move(info.columns)), budget(budget_p) {
 	}
 
 	const ColumnList &GetColumns() const override {
@@ -95,7 +99,7 @@ public:
 	}
 
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override {
-		auto bind = BindHudiAttachedScan(context, path);
+		auto bind = BindHudiAttachedScan(context, path, budget);
 		if (bind->raw_names != columns.GetColumnNames() || bind->types != columns.GetColumnTypes()) {
 			throw BinderException("Hudi table schema changed; detach and reattach the table");
 		}
@@ -119,7 +123,7 @@ public:
 		for (auto column : update.columns) {
 			auto name = columns.GetColumn(column).Name().GetIdentifierName();
 			if (name == key || std::find(ordering.begin(), ordering.end(), name) != ordering.end()) {
-				throw NotImplementedException("Hudi UPDATE cannot change record key or ordering columns");
+				throw NotImplementedException("Hudi UPDATE cannot change record key, ordering or partition columns");
 			}
 		}
 		// The kernel needs the complete row for matching and schema validation.
@@ -132,6 +136,7 @@ public:
 
 private:
 	ColumnList columns;
+	const HudiBudget budget;
 };
 
 [[noreturn]] void RejectDDL() {
@@ -140,8 +145,8 @@ private:
 
 class HudiAttachedSchema : public SchemaCatalogEntry {
 public:
-	HudiAttachedSchema(Catalog &catalog, CreateSchemaInfo &info, string path_p, HudiCreateOptions create_p)
-	    : SchemaCatalogEntry(catalog, info), path(std::move(path_p)), create(std::move(create_p)) {
+	HudiAttachedSchema(Catalog &catalog, CreateSchemaInfo &info, string path_p, HudiCreateOptions create_p, HudiBudget budget_p)
+	    : SchemaCatalogEntry(catalog, info), path(std::move(path_p)), create(std::move(create_p)), budget(budget_p) {
 	}
 
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup) override {
@@ -229,12 +234,67 @@ public:
 		retired.push_back(std::move(table));
 		version++;
 	}
-	void Alter(CatalogTransaction, AlterInfo &) override {
-		RejectDDL();
+	void Alter(CatalogTransaction transaction, AlterInfo &info) override {
+		if (info.type != AlterType::ALTER_TABLE || info.GetQualifiedName().Name() != "records" ||
+		    info.Cast<AlterTableInfo>().alter_table_type != AlterTableType::ADD_COLUMN) {
+			RejectDDL();
+		}
+		auto &context = transaction.GetContext();
+		CheckHudiWriteTarget(context, path);
+		lock_guard<mutex> guard(table_lock);
+		if (!table) {
+			throw CatalogException("Hudi table does not exist");
+		}
+		auto &add = info.Cast<AlterTableInfo>().Cast<AddColumnInfo>();
+		auto &col = add.new_column;
+		auto &columns = table->GetColumns();
+		auto scan = BindHudiAttachedScan(context, path, budget);
+		if (scan->raw_names != columns.GetColumnNames() || scan->types != columns.GetColumnTypes()) {
+			throw BinderException("Hudi table schema changed; detach and reattach the table");
+		}
+		if (columns.ColumnExists(col.Name())) {
+			if (add.if_column_not_exists) {
+				return;
+			}
+			throw CatalogException("Hudi column already exists");
+		}
+		// DuckDB expands NOT NULL / UNIQUE into a plain ADD followed by a constraint.
+		// Reject before the first step can publish an irreversible schema change.
+		if (!context.ActiveQueryIsLastStatement() || col.CompressionType() != CompressionType::COMPRESSION_AUTO ||
+		    col.HasDefaultValue() || col.Generated() || add.add_column_constraints.add_not_null ||
+		    add.add_column_constraints.add_unique || col.Type().HasAlias() ||
+		    (col.Type().id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(col.Type()).empty())) {
+			throw NotImplementedException("Hudi ADD COLUMN requires a nullable column without constraints or default");
+		}
+		switch (col.Type().id()) {
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::BLOB:
+			break;
+		default:
+			throw NotImplementedException("Unsupported Hudi ADD COLUMN type");
+		}
+		// Allocate the replacement before publishing. Bound plans still reference the old entry.
+		CreateTableInfo next(*this, Identifier("records"));
+		for (auto &old : columns.Logical()) {
+			next.columns.AddColumn(old.Copy());
+		}
+		next.columns.AddColumn(col.Copy());
+		next.columns.Finalize();
+		auto replacement = make_uniq<HudiAttachedTable>(catalog, *this, next, path, table->key, table->ordering, budget);
+		retired.reserve(retired.size() + 1);
+		AddHudiColumn(context, path, col.Name().GetIdentifierName(), col.Type(), scan->snapshot_id);
+		retired.push_back(std::move(table));
+		table = std::move(replacement);
+		version++;
 	}
 
 	void LoadTable(ClientContext &context) {
-		auto scan = BindHudiAttachedScan(context, path);
+		auto scan = BindHudiAttachedScan(context, path, budget);
 		char *raw_key = nullptr;
 		char *raw_ordering = nullptr;
 		if (hudi_table_write_layout(scan->table->handle->ptr, &raw_key, &raw_ordering) != 0) {
@@ -248,12 +308,13 @@ public:
 		}
 		info.columns.Finalize();
 		table =
-		    make_uniq<HudiAttachedTable>(catalog, *this, info, path, key.get(), StringUtil::Split(ordering.get(), ','));
+		    make_uniq<HudiAttachedTable>(catalog, *this, info, path, key.get(), StringUtil::Split(ordering.get(), ','), budget);
 		version++;
 	}
 
 	const string path;
 	const HudiCreateOptions create;
+	const HudiBudget budget;
 	atomic<idx_t> version {0};
 
 private:
@@ -282,11 +343,11 @@ vector<unique_ptr<Expression>> MakeUpdateProjection(const ColumnList &columns, c
 
 class HudiCatalog : public Catalog {
 public:
-	HudiCatalog(AttachedDatabase &db, ClientContext &context, string path_p, HudiCreateOptions create)
+	HudiCatalog(AttachedDatabase &db, ClientContext &context, string path_p, HudiCreateOptions create, HudiBudget budget)
 	    : Catalog(db), path(std::move(path_p)) {
 		CreateSchemaInfo schema_info;
 		schema_info.GetQualifiedNameMutable() = QualifiedName(GetName(), Identifier(DEFAULT_SCHEMA), Identifier());
-		schema = make_uniq<HudiAttachedSchema>(*this, schema_info, path, create);
+		schema = make_uniq<HudiAttachedSchema>(*this, schema_info, path, create, budget);
 		if (create.key.empty()) {
 			schema->LoadTable(context);
 		}
@@ -378,49 +439,131 @@ public:
 	PhysicalOperator &PlanMergeInto(ClientContext &context, PhysicalPlanGenerator &planner, LogicalMergeInto &op,
 	                                PhysicalOperator &source) override {
 		CheckHudiWriteTarget(context, path);
-		auto matched = op.actions.find(MergeActionCondition::WHEN_MATCHED);
-		auto unmatched = op.actions.find(MergeActionCondition::WHEN_NOT_MATCHED_BY_TARGET);
-		if (op.return_chunk || op.actions.size() != 2 || matched == op.actions.end() || unmatched == op.actions.end() ||
-		    matched->second.size() != 1 || unmatched->second.size() != 1) {
-			throw NotImplementedException("Hudi MERGE requires one unconditional matched UPDATE and unmatched INSERT");
+		if (op.return_chunk) {
+			throw NotImplementedException("Hudi MERGE does not support RETURNING");
 		}
-		auto &update = *matched->second[0];
-		auto &insert = *unmatched->second[0];
-		if (update.condition || insert.condition || update.action_type != MergeActionType::MERGE_UPDATE ||
-		    insert.action_type != MergeActionType::MERGE_INSERT) {
-			throw NotImplementedException("Hudi MERGE requires one unconditional matched UPDATE and unmatched INSERT");
+		using Action = MergeActionType;
+		using Match = MergeActionCondition;
+		vector<const BoundMergeIntoAction *> actions;
+		bool deletes = false, writes = false;
+		auto number = [](int32_t value) { return make_uniq<BoundConstantExpression>(Value::INTEGER(value)); };
+		auto route = [&](Match match) -> unique_ptr<Expression> {
+			auto entry = op.actions.find(match);
+			unique_ptr<Expression> skip = make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
+			if (entry == op.actions.end()) {
+				return skip;
+			}
+			auto choice = make_uniq<BoundCaseExpression>(LogicalType::INTEGER);
+			for (auto &item : entry->second) {
+				auto type = item->action_type;
+				if (type == Action::MERGE_ERROR) {
+					throw NotImplementedException("Hudi MERGE does not support ERROR");
+				}
+				auto result = skip->Copy();
+				if (type != Action::MERGE_DO_NOTHING) {
+					deletes |= type == Action::MERGE_DELETE;
+					writes |= type != Action::MERGE_DELETE;
+					result = number(NumericCast<int32_t>(actions.size()));
+					actions.push_back(item.get());
+				}
+				if (!item->condition) {
+					skip = std::move(result);
+					break;
+				}
+				choice->CaseChecksMutable().push_back({item->condition->Copy(), std::move(result)});
+			}
+			if (choice->CaseChecks().empty()) {
+				return skip;
+			}
+			choice->ElseMutable() = std::move(skip);
+			return std::move(choice);
+		};
+		auto null_test = [&](idx_t index, ExpressionType test) {
+			auto expr = make_uniq<BoundOperatorExpression>(test, LogicalType::BOOLEAN);
+			expr->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(source.GetTypes().at(index), index));
+			return expr;
+		};
+		// Materialize one action number per joined row so volatile predicates run once.
+		// The source marker is independent of nullable columns in the source itself.
+		auto matched = route(Match::WHEN_MATCHED);
+		if (op.source_marker.IsValid()) {
+			matched = make_uniq<BoundCaseExpression>(null_test(op.source_marker.GetIndex(), ExpressionType::OPERATOR_IS_NULL),
+			                                         route(Match::WHEN_NOT_MATCHED_BY_SOURCE), std::move(matched));
 		}
+		auto input_types = source.GetTypes();
+		idx_t tag = input_types.size();
+		vector<unique_ptr<Expression>> inputs;
+		for (idx_t i = 0; i < tag; i++) {
+			inputs.push_back(make_uniq<BoundReferenceExpression>(input_types[i], i));
+		}
+		inputs.push_back(make_uniq<BoundCaseExpression>(null_test(op.row_id_start, ExpressionType::OPERATOR_IS_NULL),
+		                                              route(Match::WHEN_NOT_MATCHED_BY_TARGET), std::move(matched)));
+		input_types.push_back(LogicalType::INTEGER);
+		auto &routed = planner.Make<PhysicalProjection>(input_types, std::move(inputs), source.estimated_cardinality);
+		routed.children.push_back(source);
+		auto selected = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+		selected->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, tag));
+		vector<unique_ptr<Expression>> filters;
+		filters.push_back(std::move(selected));
+		auto &filter = planner.Make<PhysicalFilter>(input_types, std::move(filters), source.estimated_cardinality);
+		filter.children.push_back(routed);
+
 		auto &columns = op.table.GetColumns();
-		auto updates = MakeUpdateProjection(columns, update.columns, update.expressions, op.bound_defaults);
+		auto types = writes ? columns.GetColumnTypes() : vector<LogicalType> {};
+		auto names = writes ? columns.GetColumnNames() : vector<string> {};
 		vector<unique_ptr<Expression>> projection;
-		for (const auto &column : columns.Physical()) {
-			auto index = column.Physical().index;
-			auto source_index = insert.column_index_map.empty() ? index : insert.column_index_map[column.Physical()];
-			auto insert_value = source_index == DConstants::INVALID_INDEX ? op.bound_defaults[index]->Copy()
-			                                                              : insert.expressions.at(source_index)->Copy();
-			auto is_unmatched =
-			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
-			is_unmatched->GetChildrenMutable().push_back(
-			    make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, op.row_id_start));
-			projection.push_back(make_uniq<BoundCaseExpression>(std::move(is_unmatched), std::move(insert_value),
-			                                                    std::move(updates[index])));
+		for (auto &type : types) {
+			auto value = make_uniq<BoundCaseExpression>(type);
+			value->ElseMutable() = make_uniq<BoundConstantExpression>(Value(type));
+			projection.push_back(std::move(value));
+		}
+		auto deleting = make_uniq<BoundCaseExpression>(LogicalType::BOOLEAN);
+		deleting->ElseMutable() = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+		for (idx_t i = 0; writes && i < actions.size(); i++) {
+			auto &action = *actions[i];
+			auto chosen = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, tag), number(NumericCast<int32_t>(i)));
+			if (action.action_type == Action::MERGE_DELETE) {
+				deleting->CaseChecksMutable().push_back(
+				    {std::move(chosen), make_uniq<BoundConstantExpression>(Value::BOOLEAN(true))});
+				continue;
+			}
+			vector<unique_ptr<Expression>> values;
+			if (action.action_type == Action::MERGE_UPDATE) {
+				values = MakeUpdateProjection(columns, action.columns, action.expressions, op.bound_defaults);
+			} else {
+				for (auto &column : columns.Physical()) {
+					auto index = column.Physical().index;
+					auto pos = action.column_index_map.empty() ? index : action.column_index_map[column.Physical()];
+					values.push_back(pos == DConstants::INVALID_INDEX ? op.bound_defaults[index]->Copy()
+					                                                 : action.expressions.at(pos)->Copy());
+				}
+			}
+			for (idx_t j = 0; j < projection.size(); j++) {
+				projection[j]->Cast<BoundCaseExpression>().CaseChecksMutable().push_back(
+				    {chosen->Copy(), std::move(values[j])});
+			}
 		}
 		projection.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, op.row_id_start));
-		auto types = columns.GetColumnTypes();
 		types.push_back(LogicalType::VARCHAR);
-		auto names = columns.GetColumnNames();
 		names.emplace_back("_duckdb_hudi_matched_key");
-		auto &input =
-		    planner.Make<PhysicalProjection>(std::move(types), std::move(projection), source.estimated_cardinality);
-		input.children.push_back(source);
-		return PlanHudiWrite(planner, input, path, std::move(names), HUDI_MERGE, Snapshot(context));
+		auto operation = writes ? HUDI_MERGE : HUDI_DELETE;
+		if (writes && deletes) {
+			projection.push_back(std::move(deleting));
+			types.push_back(LogicalType::BOOLEAN);
+			names.emplace_back("_duckdb_hudi_deleting");
+			operation = HUDI_MERGE_MIXED;
+		}
+		auto &input = planner.Make<PhysicalProjection>(std::move(types), std::move(projection), source.estimated_cardinality);
+		input.children.push_back(filter);
+		return PlanHudiWrite(planner, input, path, std::move(names), operation, Snapshot(context));
 	}
 
 private:
 	string Snapshot(ClientContext &context) {
 		auto &snapshot = Transaction::Get(context, *this).Cast<HudiAttachedTransaction>().snapshot;
 		if (snapshot.empty()) {
-			throw TransactionException("Hudi UPDATE or DELETE requires a known table snapshot");
+			throw TransactionException("Hudi UPDATE, DELETE or MERGE requires a known table snapshot");
 		}
 		return snapshot;
 	}
@@ -435,7 +578,13 @@ public:
 		attach = [](optional_ptr<StorageExtensionInfo>, ClientContext &context, AttachedDatabase &db, const string &,
 		            AttachInfo &info, AttachOptions &options) -> unique_ptr<Catalog> {
 			HudiCreateOptions create;
+			HudiBudget budget;
+			bool creation_option = false;
 			for (const auto &option : options.options) {
+				if (budget.Set(option.first, option.second)) {
+					continue;
+				}
+				creation_option = true;
 				if (option.first == "record_key") {
 					create.key = option.second.GetValue<string>();
 				} else if (option.first == "merge_on_read") {
@@ -449,10 +598,10 @@ public:
 			}
 			if (!create.key.empty()) {
 				CheckHudiWriteTarget(context, info.path);
-			} else if (!options.options.empty()) {
+			} else if (creation_option) {
 				throw InvalidInputException("Hudi creation requires a nonempty RECORD_KEY");
 			}
-			return make_uniq<HudiCatalog>(db, context, info.path, create);
+			return make_uniq<HudiCatalog>(db, context, info.path, create, budget);
 		};
 		create_transaction_manager = [](optional_ptr<StorageExtensionInfo>, AttachedDatabase &db,
 		                                Catalog &) -> unique_ptr<TransactionManager> {

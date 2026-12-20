@@ -25,10 +25,12 @@ arrow-avro = { version = "59", default-features = false }
 arrow-cast = { version = "59", features = ["prettyprint"] }
 async-trait = "0.1"
 bytes = "1"
+chrono = "0.4"
 futures = "0.3"
 # Pulled in through hudi (arrow-avro). A static library cannot carry the link
 # flags for a system xz, so build it from source into the archive.
 liblzma-sys = { version = "0.4", features = ["static"] }
+serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 url = "2"

@@ -366,6 +366,18 @@ void CreateHudiTable(ClientContext &context, const string &path, const HudiCreat
 	}
 }
 
+void AddHudiColumn(ClientContext &context, const string &path, const string &name,
+                   const LogicalType &type, const string &snapshot) {
+	ArrowSchemaWrapper schema;
+	auto properties = context.GetClientProperties();
+	ArrowConverter::ToArrowSchema(&schema.arrow_schema, {type}, {name}, properties);
+	HudiWriteSecrets secret(context, path);
+	if (hudi_add_column(path.c_str(), secret.keys.data(), secret.values.data(), secret.fields.size(), &schema.arrow_schema,
+	                    snapshot.c_str())) {
+		ThrowHudiError("Hudi ADD COLUMN");
+	}
+}
+
 void DropHudiTable(ClientContext &context, const string &path) {
 	CheckHudiWriteTarget(context, path);
 	HudiWriteSecrets secret(context, path);

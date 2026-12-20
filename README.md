@@ -75,6 +75,37 @@ so every Arrow type the kernel can emit (decimal, timestamp-with-tz,
 list/map/struct, interval, binary, …) flows through unchanged. A local path may
 be relative to the working directory.
 
+## Scan budgets
+
+`hudi_scan` and `read_hudi` accept three optional limits. Supply non-negative
+integers up to the signed BIGINT maximum. Zero is a real limit. Each scan
+checks its own selected slices, including on plan cache hits.
+
+```sql
+SELECT * FROM hudi_scan('/path/to/table', max_files => 32,
+                        max_records => 1000000, max_bytes => 536870912);
+ATTACH '/path/to/table' AS bounded (TYPE hudi, MAX_FILES 32, MAX_BYTES 536870912);
+```
+
+| Option | What counts after timeline resolution and metadata pruning |
+| --- | --- |
+| `max_files` | All base and log files in the selected slices |
+| `max_bytes` | Their combined on-disk sizes as recorded in Hudi metadata |
+| `max_records` | Sum of `numWrites` for the selected base files in their producing commits. Excludes log records and can differ from the merged result count. |
+
+A scan over budget fails before opening data files, even with `LIMIT 1`.
+For example, `max_files exceeded: planned 4, limit 3`. Metadata access,
+including the Hudi metadata table, still occurs. Missing sizes or unavailable
+write statistics (including archived commits) fail the corresponding check.
+These limits depend on accurate table metadata. They do not cap actual I/O,
+memory, or the total cost of multiple scans in a statement.
+
+Budgeted scans use a separate cache entry and skip footer sampling and
+footer-based pruning. This can retain more files. A fresh reader checks the
+completed timeline again before reading the admitted slices. Tables that
+need data file access to resolve the schema may fail during binding.
+Omit all three options to keep the usual planning behavior.
+
 ## Appending to an existing table
 
 ```sql
@@ -112,7 +143,7 @@ up to 100,000 rows and 64 MiB of Arrow data. COPY always appends.
 
 ## SQL mutations and maintenance
 
-Attach an existing unpartitioned Hudi v8/v9 table with a single record key
+Attach an existing Hudi v8/v9 table with a single record key
 and populated metadata fields. The attachment exposes one table,
 `main.records`. The same local or S3 path can still be read with
 `hudi_scan`, including time travel.
@@ -131,10 +162,57 @@ record keys and ordering fields fixed. RETURNING and ON CONFLICT are
 unsupported. TRUNCATE deletes all current rows within the write limit and
 preserves earlier snapshots.
 
-MERGE INTO supports one unconditional matched UPDATE and one unconditional
-unmatched INSERT in a single upsert commit. The target must have a completed
-snapshot. The extension checks that the selected action agrees with Hudi's
-record-key index and rejects repeated source keys.
+`MERGE INTO` evaluates each match category in SQL order. The first true
+condition wins, including `DO NOTHING`. A false or NULL condition falls
+through to the next clause. `WHEN NOT MATCHED BY SOURCE` applies to target
+rows missing from the source. Only use it with a source that covers the
+intended target range.
+
+```sql
+MERGE INTO events.main.records AS t
+USING incoming AS s ON t.id = s.id
+WHEN MATCHED AND s.removed THEN DELETE
+WHEN MATCHED AND t.label IS DISTINCT FROM s.label THEN UPDATE SET label = s.label
+WHEN NOT MATCHED AND NOT s.removed THEN INSERT (id, label) VALUES (s.id, s.label);
+```
+
+An empty target can accept its first MERGE. A statement selecting no actions
+publishes nothing. Selected keys must be distinct. DELETE uses the stored
+key. Inserts and updates must agree with the record-key index. `RETURNING`
+and `THEN ERROR` remain unsupported.
+
+If the selected rows include both deletes and upserts, hudi-rs 0.7 writes
+one `replacecommit` on CoW or MoR. This reads the full current snapshot and
+rewrites every surviving row, including rows outside the SQL predicate.
+Their Hudi commit metadata changes, so incremental consumers can see those
+rows again. Keep a single writer. The replacement requires unique stored
+keys, unchanged column types and the simple key and partition formats below.
+It is limited to 100,000 output rows and 64 MiB of accumulated Arrow arrays
+in addition to the input limits. These limits do not cap total process memory.
+A failed publication can leave pending files or metadata on storage. Inspect
+the timeline before retrying an ambiguous S3 write. Statements selecting only
+deletes or only upserts use the original key-based paths.
+
+**Partitioned attachments.** UPDATE, DELETE, MERGE and TRUNCATE support
+one stored partition column with an explicit `SIMPLE` key generator and no
+custom generator class. Both `region=east` and `east` layouts work. Keep
+record keys unique across partitions. INSERT and COPY still append and do
+not enforce uniqueness. Mutating an ambiguous key fails even when the SQL
+predicate selects a single partition. TRUNCATE also rejects duplicate keys.
+
+```sql
+ATTACH '/warehouse/sales' AS sales (TYPE hudi);
+UPDATE sales.main.records SET label = 'done' WHERE region = 'east';
+DELETE FROM sales.main.records WHERE region = 'west' AND id = 12;
+```
+
+UPDATE and matched MERGE cannot assign partition columns. Upserts require
+VARCHAR, INTEGER or BIGINT keys and simple nonempty partition values
+(letters, digits, underscores, spaces, hyphens and dots, with no leading dot).
+The writer streams the current snapshot's key and partition metadata columns
+and checks affected keys against the Hudi index before committing. This adds
+a full projected scan even for a single-row change. Scan budgets govern the
+SQL scan only and do not bound this internal write validation.
 
 For a merge-on-read table, use `CALL hudi_compact('/path/to/table')` or pass
 the S3 table URI. The function returns the number of compacted file groups.
@@ -174,7 +252,29 @@ After an interrupted operation or an ambiguous publication error, verify the
 prefix and resolve the reservation before writing to it again. The table
 path cannot be reused while the reservation exists.
 
-Transactional schema evolution through ALTER TABLE remains unsupported.
+### Add a nullable column
+
+```sql
+ATTACH '/warehouse/events' AS events (TYPE hudi);
+ALTER TABLE events.main.records ADD COLUMN source VARCHAR;
+ALTER TABLE events.main.records ADD COLUMN IF NOT EXISTS retries INTEGER;
+```
+
+On writable v8/v9 CoW and MoR attachments with the standard layout 2
+`.hoodie/timeline` directory, ADD COLUMN publishes one completed `ALTER_SCHEMA`
+instant without rewriting data files. Existing rows read as NULL. The current
+attachment sees the new column immediately. Detach and reattach other bindings
+that still hold the old schema. For additive changes, `as_of` at an earlier
+active commit exposes the columns present then. This requires reading historical
+schema metadata. Type changes still use hudi-rs reader types.
+
+Use a plain BOOLEAN, INTEGER, BIGINT, FLOAT, DOUBLE, VARCHAR or BLOB column
+with an ASCII Avro field name outside the reserved `_hoodie_` prefix. Defaults,
+constraints, generated columns, renames, drops and type changes are unsupported.
+Use autocommit and a single writer. The extension rechecks the snapshot under
+its process-local write lease. External writers must be coordinated separately.
+S3 requires conditional object creation. If the response to a PUT is lost,
+inspect the timeline and reattach before retrying.
 
 Run the integration check with the matching DuckDB CLI and a local unsigned build.
 
@@ -219,7 +319,14 @@ column's type exactly. Other predicates (floats, timestamps, `OR`, `IS NULL`,
 `LIKE`, functions, nested fields) are evaluated by DuckDB alone. Every pushed
 filter is evaluated by DuckDB as well, so a predicate the kernel cannot use
 only costs pruning, never rows. Time travel and incremental reads prune the
-same way; data-column filters on an incremental read mask rows only.
+same way. Data-column filters on an incremental read mask rows only.
+
+With hudi-rs 0.7, tables with a `column_stats` metadata index can have
+unsafe file bounds after a column changes type ([apache/hudi-rs#1279](https://github.com/apache/hudi-rs/issues/1279)).
+On these tables the scan keeps partition pruning and can use the record
+index for simple string keys. Other data predicates still filter rows but
+may read more files. `Hudi Filters` lists the row predicates. Check `File Slices`
+to see how many slices the planner kept.
 
 `read_hudi` also accepts DuckDB's table filters, the ones `EXPLAIN` lists under
 `Filters` (comparisons, `IN`, `IS NULL`, `OR` on one column, ...), and the
