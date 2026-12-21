@@ -25,18 +25,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ("mor", TableTypeValue::MergeOnRead),
     ] {
         if !root.starts_with("s3://") {
-            for hive in [false, true] {
-                let part = format!("{name}_part_{hive}");
+            for (hive, multi) in [(false, false), (true, false), (false, true), (true, true)] {
+                let suffix = if multi { "multi" } else { "part" };
+                let part = format!("{name}_{suffix}_{hive}");
+                let fields = if multi {
+                    vec!["region", "zone"]
+                } else {
+                    vec!["region"]
+                };
                 let mut partitioned = Table::create(format!("{root}/{part}"))
                     .with_table_name(&part)
                     .with_table_type(kind.clone())
-                    .with_partition_fields(["region"])
+                    .with_partition_fields(fields)
                     .with_hive_style_partitioning(hive)
                     .with_record_key_fields(["id"])
                     .with_ordering_fields(["id"])
                     .create()
                     .await?;
-                let batch = RecordBatch::try_from_iter([
+                let mut columns = vec![
                     ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
                     (
                         "label",
@@ -46,8 +52,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         "region",
                         Arc::new(StringArray::from(vec!["east", "west"])) as ArrayRef,
                     ),
-                ])?;
-                partitioned.append([batch]).await?;
+                ];
+                if multi {
+                    columns.push(("zone", Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef));
+                }
+                partitioned
+                    .append([RecordBatch::try_from_iter(columns)?])
+                    .await?;
             }
         }
         let mut builder = Table::create(format!("{}/{name}", root.trim_end_matches('/')))

@@ -17,7 +17,11 @@ fn text(batch: &RecordBatch, field: &str) -> Result<arrow::array::ArrayRef, Stri
 fn identities(table: &Table, batch: &RecordBatch, field: &str) -> Result<Vec<HoodieKey>, String> {
     let ids = text(batch, field)?;
     let partitions = partition_fields(table);
-    let paths = partitions.first().map(|p| text(batch, p)).transpose()?;
+    let complex = !partitions.is_empty()
+        && table
+            .hudi_configs
+            .get_raw(HudiTableConfig::KeyGeneratorType)
+            == Some("COMPLEX");
     let hive: bool = table
         .hudi_configs
         .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
@@ -26,29 +30,11 @@ fn identities(table: &Table, batch: &RecordBatch, field: &str) -> Result<Vec<Hoo
         .iter()
         .enumerate()
         .map(|(i, id)| {
-            let record_key = id
+            let id = id
                 .filter(|s| !s.is_empty())
-                .ok_or("Hudi MERGE requires non-NULL record keys")?
-                .to_owned();
-            let partition_path = if let Some(values) = &paths {
-                let value = values.as_string::<i32>().value(i);
-                if values.is_null(i)
-                    || value.is_empty()
-                    || value.starts_with('.')
-                    || !value
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || "_- .".contains(c))
-                {
-                    return Err("unsupported Hudi partition value".into());
-                }
-                if hive {
-                    format!("{}={value}", partitions[0])
-                } else {
-                    value.to_owned()
-                }
-            } else {
-                String::new()
-            };
+                .ok_or("Hudi MERGE requires non-NULL record keys")?;
+            let record_key = mutation_record_key(field, id, complex);
+            let partition_path = mutation_partition_path(batch, i, &partitions, hive)?;
             Ok(HoodieKey {
                 record_key,
                 partition_path,

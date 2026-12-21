@@ -79,3 +79,46 @@ with tempfile.TemporaryDirectory() as tmp:
     for kind in ('cow', 'mor'):
         for hive in (True, False):
             check(Path(tmp) / f'{kind}_part_{str(hive).lower()}', hive)
+            path = Path(tmp) / f'{kind}_multi_{str(hive).lower()}'
+            query(f"ATTACH '{path}' AS p (TYPE hudi)")
+            table = "p.main.records"
+            history = f"SELECT timestamp FROM hudi_commits('{path}') ORDER BY timestamp"
+            first = query(history)[0][0]
+            prefix, separator = ('region=', '/zone=') if hive else ('', '/')
+            expected = [
+                (1, 'a', 'east', 10, 'id:1', f'{prefix}east{separator}10'),
+                (2, 'b', 'west', 20, 'id:2', f'{prefix}west{separator}20'),
+            ]
+            select = (f"SELECT id,label,region,zone,_hoodie_record_key,_hoodie_partition_path "
+                      f"FROM hudi_scan('{path}') ORDER BY id")
+            assert query(select) == expected
+            for sql in (f"UPDATE {table} SET zone=30 WHERE id=1",
+                        f"MERGE INTO {table} t USING (SELECT 1 id) s ON t.id=s.id "
+                        "WHEN MATCHED THEN UPDATE SET region='north'"):
+                before = query(history)
+                try:
+                    query(sql)
+                except duckdb.Error as exc:
+                    assert 'partition' in str(exc), exc
+                else:
+                    raise AssertionError(sql)
+                assert query(history) == before
+            query(f"UPDATE {table} SET label='edited' WHERE region='east' AND zone=10")
+            before = len(query(history))
+            result = query(f"MERGE INTO {table} t USING (VALUES (1,'merged','east',10), "
+                           "(2,'removed','west',20),(3,'new','north',30)) s(id,label,region,zone) ON t.id=s.id "
+                           "WHEN MATCHED AND t.id=2 THEN DELETE WHEN MATCHED THEN UPDATE SET label=s.label "
+                           "WHEN NOT MATCHED THEN INSERT VALUES (s.id,s.label,s.region,s.zone) "
+                           "RETURNING merge_action,id,label,zone")
+            assert sorted(result) == [('DELETE',2,'b',20), ('INSERT',3,'new',30), ('UPDATE',1,'merged',10)], result
+            assert len(query(history)) == before + 1
+            assert query(select) == [
+                (1, 'merged', 'east', 10, 'id:1', f'{prefix}east{separator}10'),
+                (3, 'new', 'north', 30, 'id:3', f'{prefix}north{separator}30'),
+            ]
+            query(f"DELETE FROM {table} WHERE zone=30")
+            assert [row[0] for row in query(select)] == [1]
+            query(f"TRUNCATE {table}")
+            assert not query(select)
+            assert query(f"SELECT id FROM hudi_scan('{path}', as_of=>'{first}') ORDER BY id") == [(1,), (2,)]
+            query('DETACH p')

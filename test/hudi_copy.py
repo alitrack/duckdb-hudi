@@ -204,7 +204,8 @@ def main():
             update = "WHEN MATCHED THEN UPDATE SET label = s.label"
             insert = "WHEN NOT MATCHED THEN INSERT (label, id) VALUES (s.label, s.id)"
             source = "(1, 'changed'), (3, 'new')"
-            expect(merge_rows(source, update) + rows, "1,changed", "2,inserted")
+            expect(merge_rows(source, update + " RETURNING merge_action,id,label") + rows,
+                   "UPDATE,1,changed", "1,changed", "2,inserted")
             expect(merge_rows("(1, 'ignored'), (3, 'new')", insert) + rows,
                    "1,changed", "2,inserted", "3,new")
             conditional = (
@@ -223,12 +224,13 @@ def main():
             reject(merge_rows("(1, 'a'), (1, 'b')", update), "distinct record keys")
             reject(merge_rows("(4, 'a'), (4, 'b')", insert), "distinct record keys")
 
-            reject(merge_rows(source, update + " RETURNING *"), "RETURNING")
+            expect(merge_rows("(42, 'absent')", update + " RETURNING *"))
+            reject(merge_rows("(1, 'a'), (1, 'b')", update + " RETURNING *"), "distinct record keys")
             reject(merge_rows("(1, 'a'), (1, 'b')", "WHEN MATCHED THEN DELETE"), "distinct non-NULL")
             expect(timeline, *after_merge)
             expect(merge_rows("(1, NULL), (2, 'delete'), (4, 'absent')",
-                              "WHEN MATCHED AND s.label = 'delete' THEN DELETE") + rows,
-                   "1,done", "3,new", "5,added")
+                              "WHEN MATCHED AND s.label = 'delete' THEN DELETE RETURNING merge_action,id,label") + rows,
+                   "DELETE,2,inserted", "1,done", "3,new", "5,added")
             assert checked_output(run(timeline))[:-1] == after_merge
             all_commits = f"SELECT timestamp FROM hudi_commits({target}) ORDER BY timestamp;"
             original = checked_output(run(all_commits))

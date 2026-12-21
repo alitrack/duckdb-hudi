@@ -8,6 +8,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -174,6 +175,73 @@ void FinalizeCopy(ClientContext &context, FunctionData &bind_data, GlobalFunctio
 	}
 }
 
+class HudiReturningWrite : public PhysicalOperator {
+	struct WriteState : GlobalSinkState {
+		WriteState(ClientContext &context, const HudiReturningWrite &op)
+		    : writer(InitializeCopy(context, *op.bind, op.path)), rows(context, op.GetTypes()) {
+		}
+		unique_ptr<GlobalFunctionData> writer;
+		ColumnDataCollection rows;
+	};
+
+	struct ReadState : GlobalSourceState {
+		ColumnDataScanState scan;
+	};
+
+public:
+	HudiReturningWrite(PhysicalPlan &plan, vector<LogicalType> types, unique_ptr<HudiCopyBindData> bind_p,
+	                   const string &path_p, vector<column_t> return_columns_p, idx_t cardinality)
+	    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, std::move(types), cardinality),
+	      bind(std::move(bind_p)), path(path_p), return_columns(std::move(return_columns_p)) {
+		for (idx_t i = 0; i < bind->types.size(); i++) {
+			write_columns.push_back(i);
+		}
+	}
+
+	bool IsSink() const override {
+		return true;
+	}
+	bool IsSource() const override {
+		return true;
+	}
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
+		return make_uniq<WriteState>(context, *this);
+	}
+	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
+		auto &state = input.global_state.Cast<WriteState>();
+		DataChunk writes;
+		writes.InitializeEmpty(bind->types);
+		writes.ReferenceColumns(chunk, write_columns);
+		LocalFunctionData local;
+		CopySink(context, *bind, *state.writer, local, writes);
+
+		DataChunk result;
+		result.InitializeEmpty(GetTypes());
+		result.ReferenceColumns(chunk, return_columns);
+		state.rows.Append(result);
+		return SinkResultType::NEED_MORE_INPUT;
+	}
+	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &context, OperatorSinkFinalizeInput &input) const override {
+		FinalizeCopy(context, *bind, *input.global_state.Cast<WriteState>().writer);
+		return SinkFinalizeType::READY;
+	}
+	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
+		auto state = make_uniq<ReadState>();
+		sink_state->Cast<WriteState>().rows.InitializeScan(state->scan);
+		return std::move(state);
+	}
+	SourceResultType GetDataInternal(ExecutionContext &, DataChunk &chunk, OperatorSourceInput &input) const override {
+		sink_state->Cast<WriteState>().rows.Scan(input.global_state.Cast<ReadState>().scan, chunk);
+		return chunk.size() ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+	}
+
+private:
+	unique_ptr<HudiCopyBindData> bind;
+	string path;
+	vector<column_t> write_columns;
+	vector<column_t> return_columns;
+};
+
 unique_ptr<FunctionData> BindHudiCopy(ClientContext &context, CopyFunctionBindInput &input,
                                       const vector<Identifier> &names, const vector<LogicalType> &types) {
 	CheckHudiWriteTarget(context, input.info.file_path);
@@ -327,8 +395,20 @@ TableFunction HudiCompactFunction() {
 
 PhysicalOperator &PlanHudiWrite(PhysicalPlanGenerator &planner, PhysicalOperator &source, const string &path,
                                 vector<string> names, HudiWriteOperation operation, string snapshot,
-                                HudiCreateOptions create) {
+                                HudiCreateOptions create, vector<column_t> returning) {
 	auto types = source.GetTypes();
+	if (!returning.empty()) {
+		vector<LogicalType> result_types;
+		for (auto index : returning) {
+			result_types.push_back(types.at(index));
+		}
+		types.resize(names.size());
+		auto data = make_uniq<HudiCopyBindData>(std::move(types), std::move(names), operation, std::move(snapshot));
+		auto &op = planner.Make<HudiReturningWrite>(std::move(result_types), std::move(data), path, std::move(returning),
+		                                            source.estimated_cardinality);
+		op.children.push_back(source);
+		return op;
+	}
 	vector<Identifier> identifiers;
 	for (const auto &name : names) {
 		identifiers.emplace_back(name);
