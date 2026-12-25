@@ -17,11 +17,7 @@ fn text(batch: &RecordBatch, field: &str) -> Result<arrow::array::ArrayRef, Stri
 fn identities(table: &Table, batch: &RecordBatch, field: &str) -> Result<Vec<HoodieKey>, String> {
     let ids = text(batch, field)?;
     let partitions = partition_fields(table);
-    let complex = !partitions.is_empty()
-        && table
-            .hudi_configs
-            .get_raw(HudiTableConfig::KeyGeneratorType)
-            == Some("COMPLEX");
+    let complex = !partitions.is_empty() && uses_v9_complex_keys(table);
     let hive: bool = table
         .hudi_configs
         .get_or_default(HudiTableConfig::IsHiveStylePartitioning)

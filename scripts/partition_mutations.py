@@ -14,17 +14,28 @@ def query(sql):
     return con.execute(sql).fetchall()
 
 
-def check(path, hive):
+def check_layout(path, version, keygen):
+    properties = (path / '.hoodie' / 'hoodie.properties').read_text().splitlines()
+    assert f'hoodie.table.version={version}' in properties, path
+    assert f'hoodie.table.keygenerator.type={keygen}' in properties, path
+    if version == 8:
+        assert 'hoodie.write.complex.keygen.new.encoding=true' in properties, path
+
+
+def check(path, hive, complex_keys):
+    check_layout(path, 9 if hive or complex_keys else 8, 'COMPLEX' if complex_keys else 'SIMPLE')
     table = 'p.main.records'
     query(f"ATTACH '{path}' AS p (TYPE hudi)")
     history = f"SELECT timestamp FROM hudi_commits('{path}') ORDER BY timestamp"
     first = query(history)[0][0]
 
     def rows():
-        return query(f"SELECT id,label,region,_hoodie_partition_path FROM hudi_scan('{path}') ORDER BY id,region")
+        return query(f"SELECT id,label,region,_hoodie_record_key,_hoodie_partition_path "
+                     f"FROM hudi_scan('{path}') ORDER BY id,region")
 
     def row(key, label, region):
-        return key, label, region, ('region=' if hive else '') + region
+        stored_key = f'id:{key}' if complex_keys else str(key)
+        return key, label, region, stored_key, ('region=' if hive else '') + region
 
     def reject(sql, reason):
         before = rows(), query(history)
@@ -38,6 +49,7 @@ def check(path, hive):
 
     a, b = row(1, 'a', 'east'), row(2, 'b', 'west')
     assert rows() == [a, b]
+    assert query(f"SELECT rowid FROM {table} ORDER BY id") == [(a[3],), (b[3],)]
     reject(f"UPDATE {table} SET region='west' WHERE id=1", 'partition')
     query(f"UPDATE {table} SET label=upper(label)")
     assert rows() == [row(1, 'A', 'east'), row(2, 'B', 'west')], rows()
@@ -49,15 +61,20 @@ def check(path, hive):
     insert = 'WHEN NOT MATCHED THEN INSERT VALUES (s.id,s.label,s.region)'
     reject(merge.replace('t.id=s.id', 'false') + insert, 'conflicts with record key existence')
     reject(merge.replace("'north'", "'bad/path'") + 'WHEN MATCHED THEN UPDATE SET label=s.label ' + insert,
-           'unsupported Hudi partition value')
+           "unsupported Hudi partition path component for field 'region'")
     before = len(query(history))
     query(merge + 'WHEN MATCHED THEN UPDATE SET label=s.label ' + insert)
     assert len(query(history)) == before + 1
     c = row(3, 'c', 'north')
     assert rows() == [row(1, 'new', 'east'), b, c], rows()
-    query(f"DELETE FROM {table} WHERE region='west'")
+    query(f"DELETE FROM {table} WHERE id=2")
     assert rows() == [row(1, 'new', 'east'), c], rows()
-    query(merge + 'WHEN MATCHED AND t.id=1 THEN DELETE')
+    delete = merge + 'WHEN MATCHED AND t.id=1 THEN DELETE '
+    if complex_keys:
+        # The insert branch binds but both source keys already exist. The mixed
+        # plan therefore takes the delete-only write path at runtime.
+        delete += insert + ' '
+    assert query(delete + 'RETURNING merge_action,id,label') == [('DELETE', 1, 'new')]
     assert rows() == [c], rows()
     query(f"TRUNCATE {table}")
     assert not rows(), rows()
@@ -78,8 +95,11 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([sys.argv[2], tmp], check=True)
     for kind in ('cow', 'mor'):
         for hive in (True, False):
-            check(Path(tmp) / f'{kind}_part_{str(hive).lower()}', hive)
-            path = Path(tmp) / f'{kind}_multi_{str(hive).lower()}'
+            layout = str(hive).lower()
+            check(Path(tmp) / f'{kind}_part_{layout}', hive, complex_keys=False)
+            check(Path(tmp) / f'{kind}_complex_{layout}', hive, complex_keys=True)
+            path = Path(tmp) / f'{kind}_multi_{layout}'
+            check_layout(path, 9, 'COMPLEX')
             query(f"ATTACH '{path}' AS p (TYPE hudi)")
             table = "p.main.records"
             history = f"SELECT timestamp FROM hudi_commits('{path}') ORDER BY timestamp"

@@ -597,7 +597,14 @@ fn partition_fields(table: &Table) -> Vec<String> {
         .into()
 }
 
-// Match the pinned writer's key encoding for the explicitly supported layouts.
+// hudi-core 0.7 encodes the field name for all v9 COMPLEX keys. Its legacy
+// encoding flag only affects older COMPLEX/SPARK_SQL tables; SIMPLE stays bare.
+fn uses_v9_complex_keys(table: &Table) -> bool {
+    let configs = &table.hudi_configs;
+    configs.get_raw(HudiTableConfig::TableVersion) == Some("9")
+        && configs.get_raw(HudiTableConfig::KeyGeneratorType) == Some("COMPLEX")
+}
+
 fn mutation_record_key(field: &str, value: &str, complex: bool) -> String {
     if complex {
         format!("{field}:{value}")
@@ -631,7 +638,9 @@ fn mutation_partition_path(
                 .chars()
                 .all(|c| c.is_alphanumeric() || "_- .".contains(c))
         {
-            return Err("unsupported Hudi partition value".into());
+            return Err(format!(
+                "unsupported Hudi partition path component for field '{field}'"
+            ));
         }
         parts.push(if hive {
             format!("{field}={value}")
@@ -655,10 +664,7 @@ async fn write_partitioned(
     use hudi::index::{HoodieIndex, HoodieKey};
     let (field, _) = write_layout(table)?;
     let fields = partition_fields(table);
-    let complex = table
-        .hudi_configs
-        .get_raw(HudiTableConfig::KeyGeneratorType)
-        == Some("COMPLEX");
+    let complex = uses_v9_complex_keys(table);
     let hive: bool = table
         .hudi_configs
         .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
@@ -703,6 +709,7 @@ async fn write_partitioned(
                 .filter(|value| !value.is_empty())
                 .ok_or("empty or NULL Hudi record key")?;
             Ok(if delete {
+                // DELETE and delete-only MERGE already project the stored rowid.
                 key.to_owned()
             } else {
                 mutation_record_key(&field, key, complex)
@@ -1127,19 +1134,30 @@ pub fn write_layout(table: &Table) -> Result<(String, String), String> {
     if !property("hoodie.table.partition.fields").is_empty() || !partitions.is_empty() {
         let supported = match property("hoodie.table.keygenerator.type") {
             "SIMPLE" => partitions.len() == 1,
-            "COMPLEX" => property("hoodie.table.version") == "9" && !partitions.is_empty(),
+            "COMPLEX" => uses_v9_complex_keys(table) && !partitions.is_empty(),
             _ => false,
         };
         let unique: HashSet<_> = partitions.iter().collect();
-        if !supported
-            || unique.len() != partitions.len()
-            || partitions.iter().any(String::is_empty)
-            || !property("hoodie.table.keygenerator.class").is_empty()
-            || property("hoodie.datasource.write.drop.partition.columns")
-                .eq_ignore_ascii_case("true")
-        {
+        if !property("hoodie.table.keygenerator.class").is_empty() {
             return Err(
-                "Hudi partition mutations require stored fields and SIMPLE or v9 COMPLEX keys"
+                "Hudi partition mutations do not support hoodie.table.keygenerator.class".into(),
+            );
+        }
+        if property("hoodie.datasource.write.drop.partition.columns").eq_ignore_ascii_case("true") {
+            return Err(
+                "Hudi partition mutations require hoodie.datasource.write.drop.partition.columns=false"
+                    .into(),
+            );
+        }
+        if unique.len() != partitions.len() || partitions.iter().any(String::is_empty) {
+            return Err(
+                "Hudi partition mutations require distinct, nonempty partition fields".into(),
+            );
+        }
+        if !supported {
+            return Err(
+                "Hudi partition mutations require SIMPLE with one partition field \
+                 or v9 COMPLEX with at least one partition field"
                     .into(),
             );
         }

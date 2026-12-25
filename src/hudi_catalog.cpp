@@ -428,6 +428,7 @@ public:
 		if (op.return_chunk) {
 			throw NotImplementedException("Hudi DELETE does not support RETURNING");
 		}
+		// DuckDB binds the virtual rowid to the stored _hoodie_record_key.
 		vector<unique_ptr<Expression>> projection;
 		projection.push_back(op.expressions[0]->Copy());
 		auto &input = planner.Make<PhysicalProjection>(vector<LogicalType> {LogicalType::VARCHAR},

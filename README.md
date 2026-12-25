@@ -181,11 +181,13 @@ publishes nothing. Selected keys must be distinct. DELETE uses the stored
 key. Inserts and updates must agree with the record-key index. `RETURNING`
 emits the inserted or updated row, or the old row for a delete, after the
 Hudi write succeeds. The `merge_action` column identifies the action.
+The result is buffered in memory, with usage proportional to the returned rows.
 `THEN ERROR` remains unsupported.
 
 If the selected rows include both deletes and upserts, hudi-rs 0.7 writes
 one `replacecommit` on CoW or MoR. This reads the full current snapshot and
-rewrites every surviving row, including rows outside the SQL predicate.
+rewrites every surviving row, including rows outside the SQL predicate, so
+the amount of data written can be proportional to the table size.
 Their Hudi commit metadata changes, so incremental consumers can see those
 rows again. Keep a single writer. The replacement requires unique stored
 keys, unchanged column types and the simple key and partition formats below.
