@@ -25,18 +25,50 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ("mor", TableTypeValue::MergeOnRead),
     ] {
         if !root.starts_with("s3://") {
-            for hive in [false, true] {
-                let part = format!("{name}_part_{hive}");
-                let mut partitioned = Table::create(format!("{root}/{part}"))
+            for (hive, suffix) in [false, true]
+                .into_iter()
+                .flat_map(|hive| ["part", "complex", "multi"].map(|suffix| (hive, suffix)))
+            {
+                let multi = suffix == "multi";
+                let part = format!("{name}_{suffix}_{hive}");
+                let path = format!("{root}/{part}");
+                let fields = if multi {
+                    vec!["region", "zone"]
+                } else {
+                    vec!["region"]
+                };
+                let mut builder = Table::create(&path)
                     .with_table_name(&part)
                     .with_table_type(kind.clone())
-                    .with_partition_fields(["region"])
+                    .with_partition_fields(fields)
                     .with_hive_style_partitioning(hive)
                     .with_record_key_fields(["id"])
-                    .with_ordering_fields(["id"])
-                    .create()
-                    .await?;
-                let batch = RecordBatch::try_from_iter([
+                    .with_ordering_fields(["id"]);
+                if suffix == "part" && !hive {
+                    // The legacy encoding option affects COMPLEX and SPARK_SQL only.
+                    builder = builder
+                        .with_table_version(8)
+                        .with_option("hoodie.write.complex.keygen.new.encoding", "true");
+                } else {
+                    builder = builder.with_table_version(9);
+                }
+                let mut partitioned = builder.create().await?;
+                if suffix == "complex" {
+                    // The builder chooses SIMPLE for one key and one partition field.
+                    // Change the declaration on the empty table, then reopen it so
+                    // the writer generates every fixture row using COMPLEX keys.
+                    // The checksum covers the database and table names only.
+                    let properties = format!("{path}/.hoodie/hoodie.properties");
+                    let original = std::fs::read_to_string(&properties)?;
+                    let updated = original.replace(
+                        "hoodie.table.keygenerator.type=SIMPLE\n",
+                        "hoodie.table.keygenerator.type=COMPLEX\n",
+                    );
+                    assert_ne!(original, updated, "fixture must start with SIMPLE keygen");
+                    std::fs::write(properties, updated)?;
+                    partitioned = Table::new(&path).await?;
+                }
+                let mut columns = vec![
                     ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
                     (
                         "label",
@@ -46,8 +78,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         "region",
                         Arc::new(StringArray::from(vec!["east", "west"])) as ArrayRef,
                     ),
-                ])?;
-                partitioned.append([batch]).await?;
+                ];
+                if multi {
+                    columns.push(("zone", Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef));
+                }
+                partitioned
+                    .append([RecordBatch::try_from_iter(columns)?])
+                    .await?;
             }
         }
         let mut builder = Table::create(format!("{}/{name}", root.trim_end_matches('/')))

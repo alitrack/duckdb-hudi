@@ -428,6 +428,7 @@ public:
 		if (op.return_chunk) {
 			throw NotImplementedException("Hudi DELETE does not support RETURNING");
 		}
+		// DuckDB binds the virtual rowid to the stored _hoodie_record_key.
 		vector<unique_ptr<Expression>> projection;
 		projection.push_back(op.expressions[0]->Copy());
 		auto &input = planner.Make<PhysicalProjection>(vector<LogicalType> {LogicalType::VARCHAR},
@@ -439,9 +440,6 @@ public:
 	PhysicalOperator &PlanMergeInto(ClientContext &context, PhysicalPlanGenerator &planner, LogicalMergeInto &op,
 	                                PhysicalOperator &source) override {
 		CheckHudiWriteTarget(context, path);
-		if (op.return_chunk) {
-			throw NotImplementedException("Hudi MERGE does not support RETURNING");
-		}
 		using Action = MergeActionType;
 		using Match = MergeActionCondition;
 		vector<const BoundMergeIntoAction *> actions;
@@ -509,7 +507,8 @@ public:
 		filter.children.push_back(routed);
 
 		auto &columns = op.table.GetColumns();
-		auto types = writes ? columns.GetColumnTypes() : vector<LogicalType> {};
+		auto row_types = columns.GetColumnTypes();
+		auto types = writes ? row_types : vector<LogicalType> {};
 		auto names = writes ? columns.GetColumnNames() : vector<string> {};
 		vector<unique_ptr<Expression>> projection;
 		for (auto &type : types) {
@@ -519,11 +518,20 @@ public:
 		}
 		auto deleting = make_uniq<BoundCaseExpression>(LogicalType::BOOLEAN);
 		deleting->ElseMutable() = make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+		auto old_value = [&](idx_t index) {
+			return make_uniq<BoundReferenceExpression>(row_types[index], op.delete_return_columns.at(index));
+		};
 		for (idx_t i = 0; writes && i < actions.size(); i++) {
 			auto &action = *actions[i];
 			auto chosen = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
 			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, tag), number(NumericCast<int32_t>(i)));
 			if (action.action_type == Action::MERGE_DELETE) {
+				if (op.return_chunk) {
+					for (idx_t j = 0; j < row_types.size(); j++) {
+						projection[j]->Cast<BoundCaseExpression>().CaseChecksMutable().push_back(
+						    {chosen->Copy(), old_value(j)});
+					}
+				}
 				deleting->CaseChecksMutable().push_back(
 				    {std::move(chosen), make_uniq<BoundConstantExpression>(Value::BOOLEAN(true))});
 				continue;
@@ -554,9 +562,37 @@ public:
 			names.emplace_back("_duckdb_hudi_deleting");
 			operation = HUDI_MERGE_MIXED;
 		}
+		vector<column_t> returning;
+		if (op.return_chunk) {
+			if (!writes) {
+				for (idx_t i = 0; i < row_types.size(); i++) {
+					types.push_back(row_types[i]);
+					if (deletes) {
+						projection.push_back(old_value(i));
+					} else {
+						projection.push_back(make_uniq<BoundConstantExpression>(Value(row_types[i])));
+					}
+				}
+			}
+			for (idx_t i = 0; i < row_types.size(); i++) {
+				returning.push_back(writes ? i : names.size() + i);
+			}
+			returning.push_back(types.size());
+			auto action_name = make_uniq<BoundCaseExpression>(LogicalType::VARCHAR);
+			action_name->ElseMutable() = make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR));
+			for (idx_t i = 0; i < actions.size(); i++) {
+				auto chosen = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+				    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, tag), number(NumericCast<int32_t>(i)));
+				auto kind = actions[i]->action_type;
+				auto label = kind == Action::MERGE_DELETE ? "DELETE" : kind == Action::MERGE_UPDATE ? "UPDATE" : "INSERT";
+				action_name->CaseChecksMutable().push_back({std::move(chosen), make_uniq<BoundConstantExpression>(Value(label))});
+			}
+			projection.push_back(std::move(action_name));
+			types.push_back(LogicalType::VARCHAR);
+		}
 		auto &input = planner.Make<PhysicalProjection>(std::move(types), std::move(projection), source.estimated_cardinality);
 		input.children.push_back(filter);
-		return PlanHudiWrite(planner, input, path, std::move(names), operation, Snapshot(context));
+		return PlanHudiWrite(planner, input, path, std::move(names), operation, Snapshot(context), {}, std::move(returning));
 	}
 
 private:

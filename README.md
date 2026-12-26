@@ -179,11 +179,15 @@ WHEN NOT MATCHED AND NOT s.removed THEN INSERT (id, label) VALUES (s.id, s.label
 An empty target can accept its first MERGE. A statement selecting no actions
 publishes nothing. Selected keys must be distinct. DELETE uses the stored
 key. Inserts and updates must agree with the record-key index. `RETURNING`
-and `THEN ERROR` remain unsupported.
+emits the inserted or updated row, or the old row for a delete, after the
+Hudi write succeeds. The `merge_action` column identifies the action.
+The result is buffered in memory, with usage proportional to the returned rows.
+`THEN ERROR` remains unsupported.
 
 If the selected rows include both deletes and upserts, hudi-rs 0.7 writes
 one `replacecommit` on CoW or MoR. This reads the full current snapshot and
-rewrites every surviving row, including rows outside the SQL predicate.
+rewrites every surviving row, including rows outside the SQL predicate, so
+the amount of data written can be proportional to the table size.
 Their Hudi commit metadata changes, so incremental consumers can see those
 rows again. Keep a single writer. The replacement requires unique stored
 keys, unchanged column types and the simple key and partition formats below.
@@ -194,8 +198,10 @@ the timeline before retrying an ambiguous S3 write. Statements selecting only
 deletes or only upserts use the original key-based paths.
 
 **Partitioned attachments.** UPDATE, DELETE, MERGE and TRUNCATE support
-one stored partition column with an explicit `SIMPLE` key generator and no
-custom generator class. Both `region=east` and `east` layouts work. Keep
+one stored partition column with an explicit `SIMPLE` key generator, or
+one or more stored partition columns with an explicit `COMPLEX` key generator
+on v9. Both require a single record-key field and no custom generator class.
+Hive-style and non-Hive-style paths work. Keep
 record keys unique across partitions. INSERT and COPY still append and do
 not enforce uniqueness. Mutating an ambiguous key fails even when the SQL
 predicate selects a single partition. TRUNCATE also rejects duplicate keys.

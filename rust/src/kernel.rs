@@ -597,6 +597,60 @@ fn partition_fields(table: &Table) -> Vec<String> {
         .into()
 }
 
+// hudi-core 0.7 encodes the field name for all v9 COMPLEX keys. Its legacy
+// encoding flag only affects older COMPLEX/SPARK_SQL tables; SIMPLE stays bare.
+fn uses_v9_complex_keys(table: &Table) -> bool {
+    let configs = &table.hudi_configs;
+    configs.get_raw(HudiTableConfig::TableVersion) == Some("9")
+        && configs.get_raw(HudiTableConfig::KeyGeneratorType) == Some("COMPLEX")
+}
+
+fn mutation_record_key(field: &str, value: &str, complex: bool) -> String {
+    if complex {
+        format!("{field}:{value}")
+    } else {
+        value.to_owned()
+    }
+}
+
+// Build the path from the configured field order. Restrict values to the
+// same safe subset used for single-field mutations, independent of URL encoding.
+fn mutation_partition_path(
+    batch: &RecordBatch,
+    row: usize,
+    fields: &[String],
+    hive: bool,
+) -> Result<String, String> {
+    use arrow::array::Array;
+    let mut parts = Vec::with_capacity(fields.len());
+    for field in fields {
+        let col = batch
+            .column_by_name(field)
+            .ok_or("missing Hudi partition field")?;
+        if col.is_null(row) {
+            return Err("NULL Hudi partition field".into());
+        }
+        let value = arrow::util::display::array_value_to_string(col.as_ref(), row)
+            .map_err(|e| e.to_string())?;
+        if value.is_empty()
+            || value.starts_with('.')
+            || !value
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_- .".contains(c))
+        {
+            return Err(format!(
+                "unsupported Hudi partition path component for field '{field}'"
+            ));
+        }
+        parts.push(if hive {
+            format!("{field}={value}")
+        } else {
+            value
+        });
+    }
+    Ok(parts.join("/"))
+}
+
 // The attached rowid is the stored record key. An index can return just one
 // copy even when several partitions contain that key. Check the live rows
 // independently, retaining only requested keys, before starting a write.
@@ -610,9 +664,7 @@ async fn write_partitioned(
     use hudi::index::{HoodieIndex, HoodieKey};
     let (field, _) = write_layout(table)?;
     let fields = partition_fields(table);
-    let [partition] = fields.as_slice() else {
-        return Err("expected one Hudi partition column".into());
-    };
+    let complex = uses_v9_complex_keys(table);
     let hive: bool = table
         .hudi_configs
         .get_or_default(HudiTableConfig::IsHiveStylePartitioning)
@@ -649,10 +701,24 @@ async fn write_partitioned(
         return Err("partitioned Hudi writes require a VARCHAR, INTEGER or BIGINT key".into());
     }
     let keys = text(column)?;
-    let keys = keys.as_string::<i32>();
+    let keys = keys
+        .as_string::<i32>()
+        .iter()
+        .map(|key| {
+            let key = key
+                .filter(|value| !value.is_empty())
+                .ok_or("empty or NULL Hudi record key")?;
+            Ok(if delete {
+                // DELETE and delete-only MERGE already project the stored rowid.
+                key.to_owned()
+            } else {
+                mutation_record_key(&field, key, complex)
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let mut requested = HashSet::new();
-    for key in keys.iter() {
-        if !requested.insert(key.ok_or("NULL Hudi record key")?) {
+    for key in &keys {
+        if !requested.insert(key.as_str()) {
             return Err("Hudi partition mutations require distinct record keys".into());
         }
     }
@@ -691,12 +757,11 @@ async fn write_partitioned(
     }
     let mut targets = Vec::with_capacity(batch.num_rows());
     for (i, id) in keys.iter().enumerate() {
-        let id = id.ok_or("NULL Hudi record key")?;
         let old = stored.get(id);
         if let Some(marker) = &marker {
             let matched = marker.as_string::<i32>();
             if matched.is_valid(i) != old.is_some()
-                || (matched.is_valid(i) && matched.value(i) != id)
+                || (matched.is_valid(i) && matched.value(i) != id.as_str())
             {
                 return Err("Hudi MERGE action conflicts with record key existence".into());
             }
@@ -706,29 +771,7 @@ async fn write_partitioned(
         let path = if delete {
             old.ok_or("missing Hudi DELETE target")?.clone()
         } else {
-            // Restrict to values whose rendering is identical for SIMPLE keys
-            // with either URL encoding setting. hudi-rs generates the write path.
-            let col = batch
-                .column_by_name(partition)
-                .ok_or("missing Hudi partition field")?;
-            if col.is_null(i) {
-                return Err("NULL Hudi partition field".into());
-            }
-            let value = arrow::util::display::array_value_to_string(col.as_ref(), i)
-                .map_err(|e| e.to_string())?;
-            if value.is_empty()
-                || value.starts_with('.')
-                || !value
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || "_- .".contains(c))
-            {
-                return Err("unsupported Hudi partition value".into());
-            }
-            let path = if hive {
-                format!("{partition}={value}")
-            } else {
-                value
-            };
+            let path = mutation_partition_path(&batch, i, &fields, hive)?;
             if old.is_some_and(|s| s != &path) {
                 return Err("Hudi cannot change partition path".into());
             }
@@ -1087,29 +1130,44 @@ pub fn write_layout(table: &Table) -> Result<(String, String), String> {
     } else {
         ordering
     };
-    let partition = property("hoodie.table.partition.fields");
-    if !partition.is_empty() && partition_fields(table).as_slice() != [partition] {
-        return Err("Hudi partition mutations require one unambiguous partition field".into());
-    }
-    if !partition.is_empty() {
-        if partition.contains(',')
-            || property("hoodie.table.keygenerator.type") != "SIMPLE"
-            || !property("hoodie.table.keygenerator.class").is_empty()
-            || property("hoodie.datasource.write.drop.partition.columns")
-                .eq_ignore_ascii_case("true")
-        {
+    let partitions = partition_fields(table);
+    if !property("hoodie.table.partition.fields").is_empty() || !partitions.is_empty() {
+        let supported = match property("hoodie.table.keygenerator.type") {
+            "SIMPLE" => partitions.len() == 1,
+            "COMPLEX" => uses_v9_complex_keys(table) && !partitions.is_empty(),
+            _ => false,
+        };
+        let unique: HashSet<_> = partitions.iter().collect();
+        if !property("hoodie.table.keygenerator.class").is_empty() {
             return Err(
-                "Hudi partition mutations require SIMPLE keys and one stored partition field"
+                "Hudi partition mutations do not support hoodie.table.keygenerator.class".into(),
+            );
+        }
+        if property("hoodie.datasource.write.drop.partition.columns").eq_ignore_ascii_case("true") {
+            return Err(
+                "Hudi partition mutations require hoodie.datasource.write.drop.partition.columns=false"
+                    .into(),
+            );
+        }
+        if unique.len() != partitions.len() || partitions.iter().any(String::is_empty) {
+            return Err(
+                "Hudi partition mutations require distinct, nonempty partition fields".into(),
+            );
+        }
+        if !supported {
+            return Err(
+                "Hudi partition mutations require SIMPLE with one partition field \
+                 or v9 COMPLEX with at least one partition field"
                     .into(),
             );
         }
         // The catalog treats these as immutable columns in UPDATE and MERGE.
-        let fixed = if ordering.is_empty() {
-            partition.to_owned()
-        } else {
-            format!("{ordering},{partition}")
-        };
-        return Ok((key.to_owned(), fixed));
+        let mut fixed = Vec::new();
+        if !ordering.is_empty() {
+            fixed.push(ordering.to_owned());
+        }
+        fixed.extend(partitions);
+        return Ok((key.to_owned(), fixed.join(",")));
     }
     Ok((key.to_owned(), ordering.to_owned()))
 }
